@@ -23,18 +23,25 @@ if not exist "%OUT%" mkdir "%OUT%"
 set "CXX=/nologo /std:c++20 /utf-8 /EHsc /W4 /MT /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN"
 cl %CXX% /c /Fo"%OUT%\calendar.obj" src\calendar.cpp || exit /b 1
 cl %CXX% /c /Fo"%OUT%\cache.obj" src\cache.cpp || exit /b 1
+cl %CXX% /c /Fo"%OUT%\reminder.obj" src\reminder.cpp || exit /b 1
 cl %CXX% /c /Fo"%OUT%\launcher.obj" src\launcher.cpp || exit /b 1
 cl %CXX% /c /Fo"%OUT%\flyout.obj" src\flyout.cpp || exit /b 1
-set "LIBS=user32.lib gdi32.lib ole32.lib oleaut32.lib runtimeobject.lib windowsapp.lib winhttp.lib crypt32.lib xmllite.lib shlwapi.lib shell32.lib"
-link /nologo /subsystem:windows /out:"%OUT%\Win11CalendarNative.exe" "%OUT%\launcher.obj" "%OUT%\calendar.obj" "%OUT%\cache.obj" %LIBS% || exit /b 1
-link /nologo /dll /def:src\Flyout.def /out:"%OUT%\CalendarFlyout-045.dll" "%OUT%\flyout.obj" %LIBS% || exit /b 1
-cl %CXX% /Fe"%OUT%\calendar_test.exe" /Fo"%OUT%\calendar_test.obj" tests\calendar_test.cpp "%OUT%\calendar.obj" "%OUT%\cache.obj" /link %LIBS% || exit /b 1
+set "LIBS=user32.lib gdi32.lib ole32.lib oleaut32.lib runtimeobject.lib windowsapp.lib winhttp.lib crypt32.lib xmllite.lib shlwapi.lib shell32.lib bcrypt.lib propsys.lib advapi32.lib"
+link /nologo /subsystem:windows /out:"%OUT%\Win11CalendarNative.exe" "%OUT%\launcher.obj" "%OUT%\calendar.obj" "%OUT%\cache.obj" "%OUT%\reminder.obj" %LIBS% || exit /b 1
+link /nologo /dll /def:src\Flyout.def /out:"%OUT%\CalendarFlyout-050.dll" "%OUT%\flyout.obj" %LIBS% || exit /b 1
+cl %CXX% /Fe"%OUT%\calendar_test.exe" /Fo"%OUT%\calendar_test.obj" tests\calendar_test.cpp "%OUT%\calendar.obj" "%OUT%\cache.obj" "%OUT%\reminder.obj" /link %LIBS% || exit /b 1
 if /i "%ARCH%"=="x64" "%OUT%\calendar_test.exe" || exit /b 1
+cl %CXX% /Fe"%OUT%\reminder_test.exe" /Fo"%OUT%\reminder_test.obj" tests\reminder_test.cpp "%OUT%\reminder.obj" /link %LIBS% || exit /b 1
+if /i "%ARCH%"=="x64" "%OUT%\reminder_test.exe" || exit /b 1
+cl %CXX% /Fe"%OUT%\security_test.exe" /Fo"%OUT%\security_test.obj" tests\security_test.cpp "%OUT%\calendar.obj" "%OUT%\cache.obj" "%OUT%\reminder.obj" /link %LIBS% || exit /b 1
+if /i "%ARCH%"=="x64" "%OUT%\security_test.exe" || exit /b 1
+cl %CXX% /Fe"%OUT%\network_test.exe" /Fo"%OUT%\network_test.obj" tests\network_test.cpp "%OUT%\reminder.obj" /link %LIBS% ws2_32.lib || exit /b 1
+if /i "%ARCH%"=="x64" "%OUT%\network_test.exe" || exit /b 1
 cl %CXX% /Fe"%OUT%\attachment_test.exe" /Fo"%OUT%\attachment_test.obj" tests\attachment_test.cpp /link %LIBS% || exit /b 1
 if /i "%ARCH%"=="x64" "%OUT%\attachment_test.exe" || exit /b 1
-cl %CXX% /Fe"%OUT%\flyout_test.exe" /Fo"%OUT%\flyout_test.obj" tests\flyout_test.cpp "%OUT%\calendar.obj" "%OUT%\cache.obj" /link %LIBS% /MANIFEST:EMBED /MANIFESTINPUT:tests\flyout_test.manifest || exit /b 1
+cl %CXX% /Fe"%OUT%\flyout_test.exe" /Fo"%OUT%\flyout_test.obj" tests\flyout_test.cpp "%OUT%\calendar.obj" "%OUT%\cache.obj" "%OUT%\reminder.obj" /link %LIBS% /MANIFEST:EMBED /MANIFESTINPUT:tests\flyout_test.manifest || exit /b 1
 set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-set "RESOURCES=/resource:%OUT%\Win11CalendarNative.exe,Win11CalendarNative.exe /resource:%OUT%\CalendarFlyout-045.dll,CalendarFlyout-045.dll /resource:installer\Uninstall.cmd,Uninstall.cmd"
+set "RESOURCES=/resource:%OUT%\Win11CalendarNative.exe,Win11CalendarNative.exe /resource:%OUT%\CalendarFlyout-050.dll,CalendarFlyout-050.dll /resource:installer\Uninstall.cmd,Uninstall.cmd"
 set "SETUP_SOURCES=installer\Setup.cs installer\SetupForm.cs"
 set "SETUP=build\wincal-setup-%ARCH%.exe"
 if not "%~2"=="" set "SETUP=%~2"

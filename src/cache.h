@@ -10,6 +10,7 @@ inline constexpr int CacheDaysAfterToday = 180;
 struct CachedCalendar {
     LONG first{}, end{};
     std::map<LONG, std::vector<std::wstring>> days;
+    std::vector<TimedEvent> timed;
 
     bool Contains(LONG day) const { return first <= day && day < end; }
 };

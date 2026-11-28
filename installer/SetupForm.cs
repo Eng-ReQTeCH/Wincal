@@ -19,6 +19,12 @@ internal static partial class Setup
         readonly string root;
         readonly TextBox url = new TextBox(), user = new TextBox(), password = new TextBox();
         readonly CheckBox demo = new CheckBox { Text = "Try with a sample event", AutoSize = true };
+        readonly CheckBox allowHttp = new CheckBox { Text = "Allow unencrypted HTTP", AutoSize = true };
+        readonly CheckBox reminders = new CheckBox { Text = "Remind me before timed events", AutoSize = true, Checked = true };
+        readonly CheckBox sound = new CheckBox { Text = "Play a reminder sound", AutoSize = true, Checked = true };
+        readonly CheckBox showTitles = new CheckBox { Text = "Show event titles in notifications", AutoSize = true };
+        readonly NumericUpDown minutes = new NumericUpDown { Minimum = 0, Maximum = 1440, Value = 5, Width = 80 };
+        readonly SavedSettings saved;
         readonly Label feedback;
         readonly TableLayoutPanel content = Stack();
         bool checking;
@@ -27,6 +33,22 @@ internal static partial class Setup
         {
             root = directory;
             bool installed = File.Exists(Path.Combine(root, SettingsFile));
+            string savedError = null;
+            if (installed)
+            {
+                try { saved = ReadSavedSettings(Path.Combine(root, SettingsFile)); }
+                catch (Exception error) { savedError = error.Message; }
+            }
+            if (saved != null)
+            {
+                url.Text = saved.Url;
+                user.Text = saved.User;
+                allowHttp.Checked = (saved.Flags & AllowHttp) != 0;
+                reminders.Checked = (saved.Flags & RemindersOn) != 0;
+                sound.Checked = (saved.Flags & SoundOn) != 0;
+                showTitles.Checked = (saved.Flags & ShowTitles) != 0;
+                minutes.Value = saved.Minutes;
+            }
             Text = Setup.Name + " Setup";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -37,33 +59,40 @@ internal static partial class Setup
             Font = new Font("Segoe UI", 10);
             BackColor = surface;
             ForeColor = ink;
-            AutoScroll = true;
             ClientSize = new Size(600, 520);
 
             content.Padding = new Padding(28, 26, 28, 16);
             content.Dock = DockStyle.Top;
-            Controls.Add(content);
+            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            viewport.Controls.Add(content);
+            Controls.Add(viewport);
             AddRow(content, Header(), 20);
             if (installed) AddRow(content, SavedConnection(), 12);
             AddRow(content, Connection(), 14);
+            AddRow(content, ReminderOptions(), 14);
 
             feedback = LabelText("Test the connection before saving, or install with a sample event.", muted);
+            if (savedError != null) feedback.Text = savedError;
+            else if (saved != null && saved.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !allowHttp.Checked)
+                feedback.Text = "For HTTP, select Allow unencrypted HTTP and Save settings. HTTPS is recommended.";
             feedback.AccessibleName = "Connection status";
             AddRow(content, feedback, 14);
 
             var actions = InlineButtons();
-            var install = MakeButton(installed ? "Save connection" : "Install", Save, true);
+            var install = MakeButton(installed ? "Save settings" : "Install", Save, true);
             actions.Controls.Add(install);
             actions.Controls.Add(MakeButton("Test connection", TestConnection));
             AddRow(content, actions, installed ? 12 : 0);
             AcceptButton = install;
             if (installed) AddRow(content, InstalledActions(), 0);
+            if (saved != null) demo.Checked = saved.Demo;
 
             PerformLayout();
             var workArea = Screen.FromControl(this).WorkingArea;
             int chrome = Height - ClientSize.Height;
             ClientSize = new Size(ClientSize.Width, Math.Min(content.PreferredSize.Height, workArea.Height - chrome));
             ActiveControl = url;
+            FormClosed += delegate { password.Clear(); if (saved != null) saved.Password = ""; };
         }
 
         Control Header()
@@ -103,6 +132,8 @@ internal static partial class Setup
             AddRow(card, LabelText("Calendar connection", ink, 14, FontStyle.Bold), 12);
             AddRow(card, Field("CalDAV calendar URL", url, 2047), 4);
             AddRow(card, LabelText("Enter the full calendar collection URL, including its path.", muted, 9), 12);
+            AddRow(card, allowHttp, 4);
+            AddRow(card, LabelText("HTTP exposes your login and calendar data in transit. Prefer HTTPS.", muted, 9), 12);
             password.UseSystemPasswordChar = true;
             var login = Stack();
             login.ColumnCount = 3;
@@ -113,6 +144,7 @@ internal static partial class Setup
             login.Controls.Add(Field("Username", user, 255), 0, 0);
             login.Controls.Add(Field("Password", password, 511), 2, 0);
             AddRow(card, login, 12);
+            if (saved != null) AddRow(card, LabelText("Leave the password blank to keep it for this same connection.", muted, 9), 12);
             demo.CheckedChanged += delegate
             {
                 url.Enabled = user.Enabled = password.Enabled = !demo.Checked;
@@ -123,11 +155,35 @@ internal static partial class Setup
             return card;
         }
 
+        Control ReminderOptions()
+        {
+            var card = Stack();
+            card.BackColor = panel;
+            card.Padding = new Padding(18, 16, 18, 16);
+            AddRow(card, LabelText("Event reminders", ink, 14, FontStyle.Bold), 10);
+            AddRow(card, reminders, 8);
+            var lead = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false };
+            lead.Controls.Add(minutes);
+            lead.Controls.Add(LabelText("minutes before the event", muted, 9));
+            minutes.AccessibleName = "Reminder minutes before event";
+            AddRow(card, lead, 8);
+            AddRow(card, sound, 6);
+            AddRow(card, showTitles, 4);
+            AddRow(card, LabelText("Leave titles off for private reminders. All-day events are skipped.", muted, 9), 0);
+            EventHandler toggle = delegate { minutes.Enabled = sound.Enabled = showTitles.Enabled = reminders.Checked; };
+            reminders.CheckedChanged += toggle;
+            toggle(null, EventArgs.Empty);
+            return card;
+        }
+
         Control InstalledActions()
         {
             var actions = InlineButtons();
             actions.FlowDirection = FlowDirection.LeftToRight;
             actions.Controls.Add(MakeButton("Flyout status", ShowStatus));
+            var test = MakeButton("Test reminder", TestReminder);
+            test.Enabled = File.Exists(Path.Combine(root, FlyoutModule));
+            actions.Controls.Add(test);
             actions.Controls.Add(MakeButton("Uninstall", Uninstall));
             return actions;
         }
@@ -207,6 +263,7 @@ internal static partial class Setup
             var inputUser = user.Text;
             var inputPassword = password.Text;
             var useDemo = demo.Checked;
+            var permitHttp = allowHttp.Checked;
             Enabled = false;
             UseWaitCursor = true;
             SetFeedback("Testing the CalDAV connection…", muted);
@@ -216,7 +273,7 @@ internal static partial class Setup
                 Directory.CreateDirectory(temp);
                 string settings = Path.Combine(temp, SettingsFile);
                 string exe = Path.Combine(temp, Launcher);
-                WriteSettings(settings, inputUrl, inputUser, inputPassword, useDemo);
+                WriteSettings(settings, inputUrl, inputUser, ResolvePassword(inputUrl, inputUser, inputPassword), useDemo, permitHttp);
                 Extract(Launcher, exe);
                 var start = new ProcessStartInfo(exe, "--check " + Quote(settings))
                 {
@@ -226,8 +283,9 @@ internal static partial class Setup
                 {
                     using (Process process = Process.Start(start))
                     {
-                        string message = process.StandardError.ReadToEnd().Trim();
-                        process.WaitForExit();
+                        var output = process.StandardError.ReadToEndAsync();
+                        if (!process.WaitForExit(70000)) { process.Kill(); process.WaitForExit(); return "The connection test timed out."; }
+                        string message = output.GetAwaiter().GetResult().Trim();
                         if (process.ExitCode == 0) return null;
                         return message.Length > 0 ? message : "The calendar connection could not be verified.";
                     }
@@ -259,7 +317,8 @@ internal static partial class Setup
         {
             try
             {
-                Install(root, WindowsRegistry, url.Text, user.Text, password.Text, demo.Checked);
+                Install(root, WindowsRegistry, url.Text, user.Text, ResolvePassword(url.Text, user.Text, password.Text), demo.Checked,
+                    allowHttp.Checked, reminders.Checked, sound.Checked, showTitles.Checked, (uint)minutes.Value);
                 StartLauncher(root);
                 Close();
             }
@@ -273,6 +332,26 @@ internal static partial class Setup
                 StageUpdate(root, WindowsRegistry);
                 StartLauncher(root);
                 Close();
+            }
+            catch (Exception error) { SetFeedback(error.Message, ink); }
+        }
+
+        string ResolvePassword(string inputUrl, string inputUser, string inputPassword)
+        {
+            if (inputPassword.Length != 0 || saved == null || demo.Checked) return inputPassword;
+            if (inputUrl.Trim() == saved.Url && inputUser == saved.User) return saved.Password;
+            if (inputUser.Length != 0 && saved.Password.Length != 0)
+                throw new ArgumentException("Enter the password for the changed connection. The saved password is only reused for the same URL and username.");
+            return inputPassword;
+        }
+
+        void TestReminder(object sender, EventArgs args)
+        {
+            try
+            {
+                using (var process = Process.Start(new ProcessStartInfo(Path.Combine(root, Launcher), "--test-reminder")
+                { UseShellExecute = false, CreateNoWindow = true })) { }
+                SetFeedback("Test reminder requested. Windows notification settings control banners and sound.", muted);
             }
             catch (Exception error) { SetFeedback(error.Message, ink); }
         }

@@ -27,13 +27,14 @@
 
 The installers are unsigned. See the [latest release](https://github.com/Eng-ReQTeCH/Wincal/releases/latest) for SHA-256 checksums and release notes.
 
-**New in 0.4.5:** fixes the recurring “invalid event date or duration” refresh error caused by zero-length timed events. See the [changelog](CHANGELOG.md) for details.
+**New in 0.5.0:** timed-event reminders five minutes before the start, privacy and sound controls, and security hardening. See the [changelog](CHANGELOG.md) and [security model](SECURITY.md).
 
 ## Features
 
 - **Built into the calendar flyout.** Open the taskbar clock or press **Win+N**. Dots mark days with events, and selecting a date shows its event titles.
 - **Instant access to cached dates.** The encrypted cache covers the past 90 days and the next 180 days. Saved events remain available offline.
-- **Background refresh.** wincal checks for updates at sign-in, when the flyout opens, and once a minute while it remains open. Browsing outside the cache window fetches more dates.
+- **Background refresh.** wincal checks for updates at sign-in, when the flyout opens, and once a minute in the background so reminders can follow event changes. Browsing outside the cache window fetches more dates.
+- **Timed-event reminders.** Windows shows a reminder five minutes before a timed event, with optional sound. Adjust the lead time or disable reminders in setup. All-day events are skipped; event titles stay hidden unless you choose to show them.
 
 ## Setup
 
@@ -43,11 +44,17 @@ The installers are unsigned. See the [latest release](https://github.com/Eng-ReQ
 
 Choose **Keep settings** to upgrade from an earlier version, including Win11CalendarFix. Your saved connection and event cache carry over. **Flyout status** in setup shows the launcher and calendar integration status.
 
+In setup, choose **Save settings** to apply reminder or connection changes. A blank password keeps the saved password only for the same URL and username. After installation, **Test reminder** sends a generic notification using the saved sound preference.
+
+For a remote HTTP connection, explicitly select **Allow unencrypted HTTP** and save. Older settings do not grant this consent automatically. HTTPS is recommended because HTTP exposes credentials and calendar data in transit.
+
 ## Compatibility and privacy
 
 **CalDAV.** wincal reads one calendar over HTTP or HTTPS with anonymous access or HTTP Basic authentication. It needs a direct collection URL and a server that supports calendar-query reports and recurrence expansion. OAuth, automatic discovery, redirects, and event editing are unsupported.
 
-**Privacy.** Windows encrypts saved credentials and cached events for the current user. Use HTTPS to protect credentials and event data in transit.
+**Privacy.** Windows encrypts saved credentials, cached events, and reminder history for the current user. Notifications hide event titles by default. HTTPS validates certificates and uses TLS 1.2 or newer; HTTP outside literal loopback addresses requires explicit opt-in. See the [security model](SECURITY.md) for controls and limitations.
+
+**Reminders.** The background launcher must be running and Windows must be awake and signed in. Windows notification settings and Do Not Disturb control delivery and sound. Offline reminders use the last successful sync; older caches gain event times after the first successful sync. Reminders catch up shortly after resume when an event is still upcoming, but do not replay old events. Notifications are limited to three per minute.
 
 **Windows.** The integration depends on the internal Notification Center layout. It was verified with Radicale on Windows 11 25H2 x64 (build 26200.9974). The ARM64 installer contains native ARM64 binaries. Live ARM64 validation is pending.
 
@@ -71,10 +78,14 @@ Setup executables go to `build\wincal-setup-x64.exe` and `build\wincal-setup-arm
 ```powershell
 .\build\x64\installer_test.exe --registry
 .\build\x64\installer_test.exe --http
+.\build\x64\installer_test.exe --slow-http
+.\build\x64\installer_test.exe --tls
 .\build\x64\flyout_test.exe
 ```
 
-The registry test uses a temporary per-user key and covers upgrades with a locked previous DLL. The HTTP test uses a temporary loopback CalDAV server. The native flyout test requires a Windows desktop with the system XAML runtime; it hosts the production panel in a disposable hidden window and checks selection, concurrent publication, cleanup, and reattachment without changing the installed app or the shell. [GitHub Actions](.github/workflows/build.yml) builds both installers and runs the x64 build tests plus registry and HTTP checks.
+The x64 build also runs reminder and security tests covering timing, deduplication, private notification XML, shortcut registration, settings migration, HTTP consent, cache migration, and file safety. The registry test uses a temporary per-user key and covers upgrades with a locked previous DLL. HTTP tests use loopback servers, including trickled headers/body and an in-memory untrusted TLS certificate. The native flyout test requires a Windows desktop with the system XAML runtime; it hosts the production panel in a disposable hidden window and checks selection, concurrent publication, cleanup, and reattachment without changing the installed app or the shell. [GitHub Actions](.github/workflows/build.yml) builds both installers and runs the x64 build tests plus registry and network checks.
+
+To perform an explicit native notification smoke test on a Windows desktop, run `build\x64\reminder_test.exe --show`. It displays one generic reminder using a separate temporary notification identity and removes its test shortcut afterward. It does not change Windows notification policy.
 
 ## Source layout
 

@@ -1,4 +1,5 @@
 #include "../src/cache.h"
+#include "../src/reminder.h"
 #include <iostream>
 
 int main() {
@@ -60,6 +61,25 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
             "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
     };
     const CalendarRange durationRange{DayFromKey(20261116), DayFromKey(20261125)};
+    const auto timed = ParseCalendar(eventResponse("UID:timed-fixture\nDTSTART:20261117T120000Z\nDTEND:20261117T130000Z"), durationRange);
+    const auto retitled = ParseCalendar(eventResponse("UID:timed-fixture\nDTSTART:20261117T120000Z\nDTEND:20261117T130000Z", "SUMMARY:Changed title"), durationRange);
+    check(timed.error.empty() && timed.timed.size() == 1 && retitled.timed.size() == 1 && timed.timed[0].id == retitled.timed[0].id,
+        "Timed reminders must retain a stable UID/start identity across title edits");
+    check(ParseCalendar(eventResponse("DTSTART;VALUE=DATE:20261117"), durationRange).timed.empty(), "All-day events must not create reminders");
+    check(ParseCalendar(eventResponse("DTSTART:20261117T120000Z\nSTATUS:CANCELLED"), durationRange).timed.empty(), "Cancelled events must not create reminders");
+    check(!ParseCalendar(eventResponse("DTSTART:20261117T120000\n" + std::string(8193, 'A')), durationRange).error.empty(),
+        "Oversized iCalendar content lines must be rejected before unbounded allocation");
+    check(!ParseCalendar(eventResponse("DTSTART:20261117T120000\n" + std::string(32769, '\n')), durationRange).error.empty(),
+        "Newline-rich payloads must hit a bounded content-line count");
+    std::string nested = "DTSTART:20261117T120000\n";
+    for (int i = 0; i < 33; ++i) nested += "BEGIN:VALARM\n";
+    for (int i = 0; i < 33; ++i) nested += "END:VALARM\n";
+    check(!ParseCalendar(eventResponse(nested), durationRange).error.empty(), "Deep iCalendar nesting must be bounded");
+    std::string xmlDepth = prefix;
+    for (int i = 0; i < 40; ++i) xmlDepth += "<d:extra>";
+    for (int i = 0; i < 40; ++i) xmlDepth += "</d:extra>";
+    xmlDepth += "</d:multistatus>";
+    check(!ParseCalendar(xmlDepth, durationRange).error.empty(), "Deep XML nesting must be bounded");
     for (const auto& stamp : {"20261116T000000", "20261117T000000", "20261117T110000", "20261117T235959",
         "20261115T235959", "20261125T000000", "20261116T000000Z", "20261117T220000Z", "20261117T235959Z"}) {
         const auto instantaneous = ParseCalendar(eventResponse(std::string("DTSTART:") + stamp + "\nDTEND:" + stamp), durationRange);
@@ -197,16 +217,29 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
     BYTE binding = 1;
     DATA_BLOB entropy{1, &binding};
     const CachedCalendar cached{DayKey(AddDays(day, -CacheDaysBeforeToday)),
-        DayKey(AddDays(day, CacheDaysAfterToday + 1)), snapshot.days};
+        DayKey(AddDays(day, CacheDaysAfterToday + 1)), snapshot.days, snapshot.timed};
     check(SaveCalendarCache(path, entropy, cached), "The calendar should be saved to disk");
     const auto offline = LoadCalendarCache(path, entropy);
-    check(offline.Contains(DayKey(day)) && offline.days == snapshot.days,
+    check(offline.Contains(DayKey(day)) && offline.days == snapshot.days && offline.timed == snapshot.timed,
         "The encrypted cache should restore titles and date coverage");
     const CalendarRange query{DayFromKey(cached.first), DayFromKey(cached.end)};
     const LONG distantDay = cached.end;
     const CachedCalendar extra{cached.first, DayKey(AddDays(DayFromKey(distantDay), 2)),
         {{20261119, {L"Stale overlap"}}, {distantDay, {L"Distant event"}}}};
     const auto agendaCache = PrepareAgenda(query, offline, extra, L"", L"");
+    check(agendaCache.index.IsValid(), "A published agenda must pass consumer validation");
+    auto corrupt = agendaCache.index;
+    corrupt.count = MaxAgendaDays + 1;
+    check(!corrupt.IsValid() && !corrupt.Find(20261117), "Oversized IPC counts must never be used as array bounds");
+    corrupt = agendaCache.index;
+    corrupt.textLength = MaxAgendaDays * MaxDayText + 1;
+    check(!corrupt.IsValid(), "Oversized IPC text lengths must be rejected");
+    corrupt = agendaCache.index;
+    corrupt.days[0].offset = UINT32_MAX;
+    check(!corrupt.IsValid(), "Overflowing IPC offsets must be rejected");
+    corrupt = agendaCache.index;
+    corrupt.home.error[255] = L'X';
+    check(!corrupt.IsValid(), "Unterminated IPC error strings must be rejected");
     const auto agendaText = [&](LONG date) { return agendaCache.index.TextForDay(date, agendaCache.text.data()); };
     check(agendaText(20261117) == L"All-day retreat\nRecurring, teammeeting",
         "A cached date should supply all its titles without a launcher round trip");

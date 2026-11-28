@@ -28,7 +28,30 @@ struct AgendaIndex {
     uint32_t count, textLength;
     AgendaEntry days[MaxAgendaDays];
 
+    bool IsValid() const {
+        if (count > MaxAgendaDays || textLength > MaxAgendaDays * MaxDayText || home.error[255] || extra.error[255]) return false;
+        const auto validDay = [](LONG key) {
+            if (key < 16010101 || key > 99991231) return false;
+            const int year = key / 10000, month = key / 100 % 100, day = key % 100;
+            constexpr int lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+            return month >= 1 && month <= 12 && day >= 1 &&
+                day <= lengths[month - 1] + (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        };
+        const auto validRange = [&](LONG first, LONG end) { return (!first && !end) || (validDay(first) && validDay(end) && first < end); };
+        if (!validRange(home.first, home.end) || !validRange(extra.first, extra.end) || !validRange(homeQueryFirst, homeQueryEnd)) return false;
+        LONG previous = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& entry = days[i];
+            if (!validDay(entry.day) || entry.day <= previous || !entry.length || entry.length > MaxDayText ||
+                entry.offset > textLength || entry.length > textLength - entry.offset ||
+                (!home.Contains(entry.day) && !extra.Contains(entry.day))) return false;
+            previous = entry.day;
+        }
+        return true;
+    }
+
     const AgendaEntry* Find(LONG day) const {
+        if (!IsValid()) return nullptr;
         const auto end = days + count;
         const auto entry = std::lower_bound(days, end, day,
             [](const AgendaEntry& current, LONG key) { return current.day < key; });
@@ -36,6 +59,7 @@ struct AgendaIndex {
     }
 
     std::wstring TextForDay(LONG day, const wchar_t* text) const {
+        if (!IsValid() || (textLength && !text)) return L"Calendar data is unavailable. Please reopen the calendar.";
         const auto& coverage = (homeQueryFirst <= day && day < homeQueryEnd) || home.Contains(day) ? home : extra;
         const bool cached = home.Contains(day) || extra.Contains(day);
         std::wstring status;

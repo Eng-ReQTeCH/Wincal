@@ -111,6 +111,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
         const AgendaLock lock(session->agendaMutex, 0);
         if (lock.result != WAIT_OBJECT_0) return false;
         const auto& published = shared.agenda;
+        if (!published.index.IsValid()) { session->Error(E_INVALIDARG); return false; }
         agendaText.assign(published.text, published.text + published.index.textLength);
         agenda = published.index;
         agendaRevision = ReadShared(shared.agendaRevision);
@@ -263,7 +264,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
     }
 };
 
-UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.045"); return value; }
+UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.050"); return value; }
 std::atomic<std::shared_ptr<Session>> probing;
 
 LRESULT CALLBACK OnFlyoutThread(int code, WPARAM sent, LPARAM data) noexcept {

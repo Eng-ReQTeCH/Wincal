@@ -1,13 +1,17 @@
 #include "cache.h"
 #include "flyout.h"
 #include "attachment.h"
+#include "reminder.h"
+#include "secure_file.h"
 #include <xamlom.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <cstdio>
+#include <set>
 
 namespace fs = std::filesystem;
 namespace {
@@ -18,22 +22,28 @@ struct ComApartment {
     ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
 };
 
-bool ReadSettings(const fs::path& path, Settings& settings, std::vector<BYTE>* cacheContext = nullptr) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) return false;
-    const auto size = file.tellg();
-    if (size <= 0 || size > 32768) return false;
-    file.seekg(0);
-    std::vector<BYTE> bytes(static_cast<size_t>(size));
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return false;
+bool ReadSettings(const fs::path& path, Settings& settings, std::vector<BYTE>* cacheContext = nullptr, std::vector<BYTE>* legacyContext = nullptr) {
+    settings = Settings{};
+    auto bytes = ReadDataFile(path, 32768);
+    if (bytes.empty()) return false;
     DATA_BLOB encrypted{static_cast<DWORD>(bytes.size()), bytes.data()}, clear{};
+    struct EraseData { DATA_BLOB& blob; ~EraseData() { if (blob.pbData) { SecureZeroMemory(blob.pbData, blob.cbData); LocalFree(blob.pbData); } } } eraseData{clear};
     if (!CryptUnprotectData(&encrypted, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear)) return false;
-    if (clear.cbData == sizeof(Settings)) memcpy(&settings, clear.pbData, sizeof(Settings));
-    const bool valid = clear.cbData == sizeof(Settings) && !settings.url[2047] && !settings.username[255] &&
-        !settings.password[511] && settings.demo <= 1;
-    SecureZeroMemory(clear.pbData, clear.cbData);
-    LocalFree(clear.pbData);
-    if (valid && cacheContext) *cacheContext = std::move(bytes);
+    const bool knownSize = clear.cbData == sizeof(Settings) || clear.cbData == LegacySettingsSize;
+    if (knownSize) memcpy(&settings, clear.pbData, clear.cbData);
+    const auto paddedString = [](const auto& value) {
+        const auto end = std::find(std::begin(value), std::end(value), L'\0');
+        return end != std::end(value) && std::all_of(end, std::end(value), [](wchar_t c) { return c == L'\0'; });
+    };
+    const bool valid = knownSize && paddedString(settings.url) && paddedString(settings.username) &&
+        paddedString(settings.password) && settings.demo <= 1 && !(settings.flags & ~KnownSettingsFlags) && settings.reminderMinutes <= 1440;
+    if (valid && cacheContext) {
+        const auto key = ReminderId(std::wstring(settings.url) + L'\0' + settings.username + L'\0' + (settings.demo ? L"1" : L"0"), 0);
+        if (key.empty()) return false;
+        const auto* first = reinterpret_cast<const BYTE*>(key.data());
+        cacheContext->assign(first, first + key.size() * sizeof(wchar_t));
+    }
+    if (valid && legacyContext) *legacyContext = std::move(bytes);
     return valid;
 }
 
@@ -68,11 +78,16 @@ constexpr int ExtraDaysBefore = 62, ExtraDaysAfter = 62;
 
 class CalendarSync {
 public:
-    CalendarSync(const Settings& settings, fs::path cacheFile, DATA_BLOB entropy, std::wofstream& status)
+    CalendarSync(const Settings& settings, fs::path cacheFile, DATA_BLOB entropy, std::wofstream& status, DATA_BLOB legacyEntropy = {})
         : settings(settings), cacheFile(std::move(cacheFile)), entropy(entropy), status(status),
           home(LoadCalendarCache(this->cacheFile, entropy)) {
+        if (!home.first && legacyEntropy.cbData) {
+            home = LoadCalendarCache(this->cacheFile, legacyEntropy);
+            if (home.first) saveNeeded = !SaveCalendarCache(this->cacheFile, entropy, home);
+        }
         if (home.first) status << L"Loaded the saved cache for " << home.days.size() << L" event dates.\n";
     }
+    const std::vector<TimedEvent>& TimedEvents() const { return home.timed; }
 
     void Tick(FlyoutState& state, HANDLE mutex, bool isOpen) {
         SYSTEMTIME local{};
@@ -87,7 +102,7 @@ public:
             homeRange = {AddDays(date, -CacheDaysBeforeToday), AddDays(date, CacheDaysAfterToday + 1)};
             refreshHome = dirty = true;
         }
-        if (opened || (now >= nextRefresh && (isOpen || !homeError.empty()))) {
+        if (opened || now >= nextRefresh) {
             refreshHome = true;
             refreshExtra = isOpen;
             failedExtra = {};
@@ -137,13 +152,13 @@ private:
             error = std::move(result.error);
             if (!error.empty()) status << error << L'\n';
         }
-        CachedCalendar resolved{DayKey(requestedRange.first), DayKey(requestedRange.end), std::move(result.days)};
+        CachedCalendar resolved{DayKey(requestedRange.first), DayKey(requestedRange.end), std::move(result.days), std::move(result.timed)};
         if (!error.empty()) {
             if (!requestIsHome) failedExtra = std::move(resolved);
             return;
         }
         auto& target = requestIsHome ? home : extra;
-        const bool changed = target.first != resolved.first || target.end != resolved.end || target.days != resolved.days;
+        const bool changed = target.first != resolved.first || target.end != resolved.end || target.days != resolved.days || target.timed != resolved.timed;
         if (changed) {
             target = std::move(resolved);
             dirty = true;
@@ -157,7 +172,9 @@ private:
 
     void Publish(FlyoutState& state, HANDLE mutex) {
         const auto snapshot = PrepareAgenda(homeRange, home, extra, homeError, extraError);
-        const AgendaLock lock(mutex, INFINITE);
+        // The shell must never hold up synchronization or reminder delivery.
+        // Leave dirty set on contention and retry publication on the next tick.
+        const AgendaLock lock(mutex, 0);
         if (!lock.OwnsMutex()) return;
         state.agenda.index = snapshot.index;
         std::copy(snapshot.text.begin(), snapshot.text.end(), state.agenda.text);
@@ -178,8 +195,53 @@ private:
     bool wasOpen{}, refreshHome{}, refreshExtra{}, requestIsHome{}, dirty{true}, saveNeeded{};
 };
 
-constexpr wchar_t BuildStatus[] = L"wincal 0.4.5.";
-constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-045.dll";
+constexpr wchar_t BuildStatus[] = L"wincal 0.5.0.";
+constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-050.dll";
+
+class Reminders {
+public:
+    Reminders(const Settings& config, const fs::path& root) : settings(config), path(root / L"reminder-state.bin"),
+        connection(ReminderId(std::wstring(config.url) + L'\0' + config.username, 0)), history(LoadReminderHistory(path, connection)) {}
+
+    void Tick(const std::vector<TimedEvent>& events, std::wofstream& status) {
+        const auto tick = GetTickCount64();
+        if (tick < nextAttempt) return;
+        nextAttempt = tick + 1000;
+        FILETIME file{};
+        GetSystemTimeAsFileTime(&file);
+        ULARGE_INTEGER now{};
+        now.LowPart = file.dwLowDateTime; now.HighPart = file.dwHighDateTime;
+        if (events != previousEvents) {
+            std::set<std::wstring> current;
+            for (const auto& event : events) current.insert(event.id);
+            for (const auto& event : previousEvents)
+                if (!current.contains(event.id) && history.contains(event.id)) RemoveReminderNotification(event.id);
+            previousEvents = events;
+        }
+        for (const auto& event : DueReminders(events, settings, now.QuadPart, history)) {
+            std::wstring error;
+            const auto saved = [&](const auto& values) {
+                const bool success = !connection.empty() && SaveReminderHistory(path, values, connection);
+                if (!success) error = L"Reminders paused: the encrypted reminder history could not be saved.";
+                return success;
+            };
+            if (!DeliverReminder(event, now.QuadPart, history, saved, [&] { return ShowReminder(event, settings, error); })) {
+                if (error != lastError) { status << error << L'\n'; lastError = error; }
+                nextAttempt = tick + 60000;
+                break;
+            }
+            lastError.clear();
+            status << L"Displayed a calendar reminder.\n";
+        }
+    }
+private:
+    const Settings& settings;
+    fs::path path;
+    std::wstring connection, lastError;
+    ReminderHistory history;
+    std::vector<TimedEvent> previousEvents;
+    ULONGLONG nextAttempt{};
+};
 
 class FlyoutAttachment {
 public:
@@ -240,21 +302,26 @@ int Watch(const fs::path& root) {
     if (!instance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     const auto log = root / L"status.txt";
+    if (!SafeDataPath(log)) return 1;
     std::wofstream status(log, std::ios::trunc);
     status << BuildStatus << L" Waiting for the stock calendar.\n" << std::flush;
 
     const auto settingsFile = root / L"settings.bin";
     Settings settings;
-    std::vector<BYTE> cacheContext;
+    std::vector<BYTE> cacheContext, legacyContext;
     struct Erase { Settings& settings; ~Erase() { SecureZeroMemory(&settings, sizeof(settings)); } } erase{settings};
-    if (!ReadSettings(settingsFile, settings, &cacheContext)) {
+    if (!ReadSettings(settingsFile, settings, &cacheContext, &legacyContext)) {
         status << L"Could not read saved settings.\n";
         return 1;
     }
     const DATA_BLOB entropy{static_cast<DWORD>(cacheContext.size()), cacheContext.data()};
-    CalendarSync sync(settings, root / L"events.bin", entropy, status);
+    const DATA_BLOB legacyEntropy{static_cast<DWORD>(legacyContext.size()), legacyContext.data()};
+    CalendarSync sync(settings, root / L"events.bin", entropy, status, legacyEntropy);
     const ComApartment apartment;
     if (FAILED(apartment.result)) return 1;
+    SetCurrentProcessExplicitAppUserModelID(ReminderAppId);
+    Reminders reminders(settings, root);
+    if (!(settings.flags & RemindersEnabled) || !(settings.flags & ReminderTitles)) ClearReminderNotifications();
 
     Handle agendaMutex(CreateMutexW(nullptr, FALSE, nullptr));
     Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FlyoutState), nullptr));
@@ -282,6 +349,7 @@ int Watch(const fs::path& root) {
         EnumDisplayMonitors(nullptr, nullptr, ProbeMonitor, reinterpret_cast<LPARAM>(&window));
         InterlockedExchange64(&view->window, reinterpret_cast<LONG64>(window));
         sync.Tick(*view, agendaMutex.get(), window != nullptr);
+        reminders.Tick(sync.TimedEvents(), status);
         attachment.Tick(window, *view, mapping.get(), agendaMutex.get(), status);
         const LONG selection = ReadShared(view->cachedSelection);
         if (selection != lastSelection) {
@@ -290,6 +358,7 @@ int Watch(const fs::path& root) {
         }
         if (status.tellp() >= 64 * 1024) {
             status.close();
+            if (!SafeDataPath(log)) return 1;
             status.open(log, std::ios::trunc);
             status << BuildStatus << L" Recent calendar activity.\n";
         }
@@ -302,14 +371,40 @@ int Watch(const fs::path& root) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         int count{};
         auto args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return 1;
         const fs::path root = fs::path(args[0]).parent_path();
+        if (count >= 2 && (!wcscmp(args[1], L"--toast-server") || !wcscmp(args[1], L"--register-notifications") || !wcscmp(args[1], L"--unregister-notifications"))) {
+            const bool server = !wcscmp(args[1], L"--toast-server");
+            const bool remove = !wcscmp(args[1], L"--unregister-notifications");
+            LocalFree(args);
+            const ComApartment apartment;
+            if (FAILED(apartment.result)) return 1;
+            return server ? RunReminderActivationServer() : ConfigureReminderRegistration(remove);
+        }
+        const bool reminderTest = count == 2 && !wcscmp(args[1], L"--test-reminder");
         const bool quiet = count == 3 && wcscmp(args[1], L"--check") == 0;
         const bool test = quiet || (count == 3 && wcscmp(args[1], L"--test") == 0);
         const fs::path settingsFile = test ? fs::path(args[2]) : root / L"settings.bin";
         LocalFree(args);
+        if (reminderTest) {
+            const ComApartment apartment;
+            Settings settings;
+            if (FAILED(apartment.result) || !ReadSettings(settingsFile, settings)) return 1;
+            FILETIME file{};
+            GetSystemTimeAsFileTime(&file);
+            ULARGE_INTEGER now{};
+            now.LowPart = file.dwLowDateTime; now.HighPart = file.dwHighDateTime;
+            TimedEvent event{ReminderId(L"wincal reminder test", now.QuadPart), L"wincal reminder test", now.QuadPart + 300 * TicksPerSecond};
+            settings.flags |= ReminderTitles;
+            std::wstring error;
+            const bool shown = ShowReminder(event, settings, error);
+            SecureZeroMemory(&settings, sizeof(settings));
+            if (!shown) MessageBoxW(nullptr, error.c_str(), L"wincal reminder", MB_OK | MB_ICONINFORMATION);
+            return shown ? 0 : 1;
+        }
         if (!test) return Watch(root);
 
         Settings settings;

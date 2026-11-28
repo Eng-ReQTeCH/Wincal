@@ -17,5 +17,6 @@
 settings.bin
 events.bin
 events.bin.tmp
+reminder-state.bin
 status.txt
 /FUTUREUPDATES.md

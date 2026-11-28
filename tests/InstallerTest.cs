@@ -7,6 +7,10 @@ using System.Net.Sockets;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Net.Security;
+using System.Security.Authentication;
 using Microsoft.Win32;
 
 internal static class InstallerTest
@@ -170,6 +174,145 @@ internal static class InstallerTest
         return "<C:time-range start=\"" + start + "\" end=\"" + end + "\"";
     }
 
+    static void CheckSettingsValidation(string root)
+    {
+        string path = Path.Combine(root, "validation.bin");
+        Action<Action, string> rejects = (action, message) =>
+        {
+            bool rejected = false;
+            try { action(); } catch (ArgumentException) { rejected = true; }
+            Require(rejected, message);
+        };
+        rejects(() => Setup.WriteSettings(path, "http://calendar.example.invalid/events/", "fixture", "secret", false),
+            "New non-loopback HTTP connections must require explicit consent.");
+        Setup.WriteSettings(path, "http://calendar.example.invalid/events/", "fixture", "secret", false, true, true, false, true, 15);
+        var value = Setup.ReadSavedSettings(path);
+        Require(value.Flags == (Setup.AllowHttp | Setup.RemindersOn | Setup.ShowTitles) && value.Minutes == 15,
+            "HTTP consent and reminder preferences did not round-trip.");
+        Setup.WriteSettings(path, "https://calendar.example.invalid/events/", "fixture", "secret", false);
+        value = Setup.ReadSavedSettings(path);
+        Require(value.Flags == (Setup.RemindersOn | Setup.SoundOn) && value.Minutes == 5,
+            "Secure defaults must hide notification titles and use a five-minute reminder.");
+        var golden = new Setup.SavedSettings { Url = "https://example.invalid/calendar/", User = "fixture", Password = "secret" };
+        Require(Encoding.Unicode.GetString(Setup.ConnectionEntropy(golden)) == "7159651fa7c39305558630d4d9ece1403d5f688cb6cd3f783fa47544c8914e5e",
+            "Managed cache entropy must match the native serialization contract.");
+        string migration = Path.Combine(root, "migration.bin");
+        byte[] contents = Encoding.Unicode.GetBytes("legacy cache fixture");
+        File.WriteAllBytes(migration, ProtectedData.Protect(contents, File.ReadAllBytes(path), DataProtectionScope.CurrentUser));
+        value.Flags ^= Setup.SoundOn;
+        Setup.MigrateCache(path, migration, value);
+        byte[] restored = ProtectedData.Unprotect(File.ReadAllBytes(migration), Setup.ConnectionEntropy(value), DataProtectionScope.CurrentUser);
+        Require(Convert.ToBase64String(restored) == Convert.ToBase64String(contents), "Reminder settings must preserve a previous encrypted cache.");
+        string migrated = Convert.ToBase64String(File.ReadAllBytes(migration));
+        Setup.MigrateCache(path, migration, value);
+        Require(Convert.ToBase64String(File.ReadAllBytes(migration)) == migrated, "An already migrated cache should remain unchanged.");
+        value.User = "different-account";
+        Setup.MigrateCache(path, migration, value);
+        Require(Convert.ToBase64String(File.ReadAllBytes(migration)) == migrated, "Account changes must not migrate another account's cache.");
+        File.Delete(migration);
+        rejects(() => Setup.WriteSettings(path, "https://calendar.example.invalid/events/\r\n", "", "", false), "URL controls must be rejected.");
+        rejects(() => Setup.WriteSettings(path, "https://calendar.example.invalid/events/", "fixture", "secret\0hidden", false), "Embedded credential terminators must be rejected.");
+        rejects(() => Setup.WriteSettings(path, "https://calendar.example.invalid/events/", "fixture", "secret", false, false, true, true, false, 1441), "Reminder lead times must be bounded.");
+        File.Delete(path);
+        Console.WriteLine("Managed HTTP consent, reminder preferences and settings validation passed.");
+    }
+
+    static void CheckSlowHttp(string launcher, string settings, bool headers)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Setup.WriteSettings(settings, "http://127.0.0.1:" + port + "/slow", "", "", false);
+            var accept = listener.AcceptTcpClientAsync();
+            using (Process process = Process.Start(new ProcessStartInfo(launcher, "--check " + Setup.Quote(settings))
+            { UseShellExecute = false, RedirectStandardError = true }))
+            {
+                try
+                {
+                    Require(accept.Wait(10000), "The slow-server test did not connect.");
+                    var elapsed = Stopwatch.StartNew();
+                    using (TcpClient client = accept.Result)
+                    using (NetworkStream stream = client.GetStream())
+                    using (var reader = new StreamReader(stream, Encoding.ASCII))
+                    {
+                        stream.ReadTimeout = 5000;
+                        reader.ReadLine();
+                        string line;
+                        int length = 0;
+                        while (!string.IsNullOrEmpty(line = reader.ReadLine()))
+                            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                length = int.Parse(line.Substring(15), CultureInfo.InvariantCulture);
+                        Require(length > 0 && length < 4096 && reader.ReadBlock(new char[length], 0, length) == length, "Expected the full bounded test request.");
+                        byte[] prefix = Encoding.ASCII.GetBytes(headers ? "HTTP/1.1 207 Multi-Status\r\nX-Slow: " :
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n");
+                        stream.Write(prefix, 0, prefix.Length);
+                        while (!process.HasExited && elapsed.ElapsedMilliseconds < 45000)
+                        {
+                            try { stream.WriteByte(32); stream.Flush(); } catch (IOException) { break; }
+                            System.Threading.Thread.Sleep(250);
+                        }
+                    }
+                    Require(process.WaitForExit(5000) && process.ExitCode != 0 && elapsed.ElapsedMilliseconds < 45000,
+                        "Trickled response " + (headers ? "headers" : "body") + " must hit a total reception deadline.");
+                }
+                finally { if (!process.HasExited) { process.Kill(); process.WaitForExit(); } }
+            }
+        }
+        finally { listener.Stop(); }
+        Console.WriteLine("Slow response " + (headers ? "header" : "body") + " deadline passed.");
+    }
+
+    static void CheckInvalidTls(string launcher, string settings)
+    {
+        // The certificate exists only in memory; no trust-store changes or keys
+        // are written to disk. The client must reject it before sending HTTP.
+        using (RSA key = RSA.Create(2048))
+        {
+            var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            using (X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1)))
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                try
+                {
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    Setup.WriteSettings(settings, "https://127.0.0.1:" + port + "/calendar", "tls-fixture", Guid.NewGuid().ToString("N"), false);
+                    var accept = listener.AcceptTcpClientAsync();
+                    using (Process process = Process.Start(new ProcessStartInfo(launcher, "--check " + Setup.Quote(settings))
+                    { UseShellExecute = false, RedirectStandardError = true }))
+                    {
+                        try
+                        {
+                            Require(accept.Wait(10000), "The TLS fixture did not receive a connection.");
+                            bool receivedApplicationData = false;
+                            using (TcpClient client = accept.Result)
+                            using (var stream = new SslStream(client.GetStream(), false))
+                            {
+                                stream.ReadTimeout = 5000;
+                                stream.WriteTimeout = 5000;
+                                try
+                                {
+                                    var handshake = stream.AuthenticateAsServerAsync(certificate, false, SslProtocols.Tls12, false);
+                                    if (handshake.Wait(10000)) receivedApplicationData = stream.ReadByte() >= 0;
+                                }
+                                catch (AggregateException) { }
+                                catch (AuthenticationException) { }
+                                catch (IOException) { }
+                            }
+                            Require(!receivedApplicationData && process.WaitForExit(10000) && process.ExitCode != 0,
+                                "An untrusted TLS certificate must be rejected before any HTTP credentials are sent.");
+                        }
+                        finally { if (!process.HasExited) { process.Kill(); process.WaitForExit(); } }
+                    }
+                }
+                finally { listener.Stop(); }
+            }
+        }
+        Console.WriteLine("Untrusted TLS certificate and credential-protection test passed.");
+    }
+
     static int Main(string[] args)
     {
         string suffix = "wincal-test-" + Guid.NewGuid().ToString("N");
@@ -177,6 +320,8 @@ internal static class InstallerTest
         string registry = @"Software\" + suffix;
         bool registryTest = args.Length == 1 && args[0] == "--registry";
         bool httpTest = args.Length == 1 && args[0] == "--http";
+        bool slowTest = args.Length == 1 && args[0] == "--slow-http";
+        bool tlsTest = args.Length == 1 && args[0] == "--tls";
         try
         {
             if (!registryTest) Directory.CreateDirectory(root);
@@ -194,12 +339,15 @@ internal static class InstallerTest
                 Setup.WriteSettings(settings, "", "", "", true);
             }
             File.WriteAllText(tap, "legacy module test fixture");
+            CheckSettingsValidation(root);
             using (Process process = Process.Start(launcher, "--check " + Setup.Quote(settings)))
             {
                 Require(process.WaitForExit(10000), "Test launcher did not complete.");
                 Require(process.ExitCode == 0, "Launcher could not read the encrypted settings.");
             }
             if (httpTest) CheckHttp(launcher, settings);
+            if (slowTest) { CheckSlowHttp(launcher, settings, true); CheckSlowHttp(launcher, settings, false); }
+            if (tlsTest) CheckInvalidTls(launcher, settings);
             if (registryTest)
             {
                 Require(Setup.Install(root, registry, "", "", "", true), "Settings update reported itself as a fresh install.");
@@ -224,7 +372,7 @@ internal static class InstallerTest
                 CheckShellAccess(module, settings);
                 // Simulate an upgrade while the shell still holds the previous
                 // version of the DLL. A new filename must carry the new code.
-                const string oldModuleName = "CalendarFlyout-044.dll";
+                const string oldModuleName = "CalendarFlyout-045.dll";
                 string oldModule = Path.Combine(root, oldModuleName);
                 File.WriteAllText(oldModule, "previous version fixture");
                 File.Delete(module);

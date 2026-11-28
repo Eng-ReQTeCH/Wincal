@@ -1,4 +1,5 @@
 #include "cache.h"
+#include "secure_file.h"
 #include <fstream>
 #include <sstream>
 
@@ -53,13 +54,8 @@ AgendaPublication PrepareAgenda(CalendarRange query, const CachedCalendar& home,
 }
 
 CachedCalendar LoadCalendarCache(const std::filesystem::path& path, const DATA_BLOB& entropy) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) return {};
-    const auto size = input.tellg();
-    if (size <= 0 || size > static_cast<std::streamoff>(MaxCacheBytes)) return {};
-    std::vector<BYTE> encrypted(static_cast<size_t>(size));
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(encrypted.data()), size)) return {};
+    auto encrypted = ReadDataFile(path, MaxCacheBytes);
+    if (encrypted.empty()) return {};
     DATA_BLOB data{static_cast<DWORD>(encrypted.size()), encrypted.data()}, context = entropy;
     ProtectedBuffer clear;
     if (!CryptUnprotectData(&data, nullptr, &context, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear.blob) ||
@@ -74,11 +70,30 @@ CachedCalendar LoadCalendarCache(const std::filesystem::path& path, const DATA_B
     if (!(fields >> calendar.first >> calendar.end) || calendar.first >= calendar.end ||
         DayKey(AddDays(DayFromKey(calendar.first), CacheDaysBeforeToday + CacheDaysAfterToday + 1)) != calendar.end) return {};
     std::wstring line;
+    size_t titleCount = 0;
     while (std::getline(records, line)) {
-        if (line.size() <= 9 || line.size() > 509 || line[8] != L'\t' ||
+        if (line.starts_with(L"R\t")) {
+            if (line.size() > 600 || calendar.timed.size() >= 4096) return {};
+            const auto separator = line.find(L'\t', 2);
+            const auto titleAt = separator == line.npos ? line.npos : line.find(L'\t', separator + 1);
+            if (separator != 66 || titleAt == line.npos || titleAt + 1 == line.size()) return {};
+            const auto id = line.substr(2, 64);
+            if (id.find_first_not_of(L"0123456789abcdef") != id.npos) return {};
+            const auto stamp = line.substr(separator + 1, titleAt - separator - 1);
+            if (stamp.empty() || stamp.size() > 19 || stamp.find_first_not_of(L"0123456789") != stamp.npos) return {};
+            uint64_t ticks{};
+            for (const auto character : stamp) {
+                if (ticks > (2650467743999999999ULL - (character - L'0')) / 10) return {};
+                ticks = ticks * 10 + character - L'0';
+            }
+            if (!ticks) return {};
+            calendar.timed.push_back({id, line.substr(titleAt + 1), ticks});
+            continue;
+        }
+        if (++titleCount > 100000 || line.size() <= 9 || line.size() > 509 || line[8] != L'\t' ||
             line.find_first_not_of(L"0123456789") != 8) return {};
         const LONG day = std::stol(line.substr(0, 8));
-        if (!calendar.Contains(day)) return {};
+        if (!calendar.Contains(day) || DayKey(AddDays(DayFromKey(day), 0)) != day) return {};
         calendar.days[day].push_back(line.substr(9));
     }
     return calendar;
@@ -92,6 +107,13 @@ bool SaveCalendarCache(const std::filesystem::path& path, const DATA_BLOB& entro
             if (records.size() * sizeof(wchar_t) > MaxCacheBytes / 2) return false;
         }
     }
+    if (calendar.timed.size() > 4096) return false;
+    for (const auto& event : calendar.timed) {
+        if (event.id.size() != 64 || event.id.find_first_not_of(L"0123456789abcdef") != event.id.npos ||
+            !event.startUtc || event.startUtc > 2650467743999999999ULL || event.title.empty() || event.title.size() > 500 || event.title.find_first_of(L"\r\n\t") != event.title.npos) return false;
+        records += L"R\t" + event.id + L"\t" + std::to_wstring(event.startUtc) + L"\t" + event.title + L"\n";
+        if (records.size() * sizeof(wchar_t) > MaxCacheBytes / 2) return false;
+    }
     DATA_BLOB clear{static_cast<DWORD>(records.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(records.data())};
     DATA_BLOB context = entropy;
     ProtectedBuffer encrypted;
@@ -100,18 +122,5 @@ bool SaveCalendarCache(const std::filesystem::path& path, const DATA_BLOB& entro
     SecureZeroMemory(clear.pbData, clear.cbData);
     if (!protectedData) return false;
 
-    auto staging = path;
-    staging += L".tmp";
-    {
-        std::ofstream output(staging, std::ios::binary | std::ios::trunc);
-        output.write(reinterpret_cast<const char*>(encrypted.blob.pbData), encrypted.blob.cbData);
-        output.close();
-        if (!output) {
-            DeleteFileW(staging.c_str());
-            return false;
-        }
-    }
-    if (MoveFileExW(staging.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
-    DeleteFileW(staging.c_str());
-    return false;
+    return WriteDataFile(path, encrypted.blob.pbData, encrypted.blob.cbData);
 }

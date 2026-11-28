@@ -1,4 +1,5 @@
 #include "calendar.h"
+#include "reminder.h"
 #include <unknwn.h>
 #include <objidl.h>
 #include <winhttp.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <memory>
 #include <string_view>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 using unique_http = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
@@ -16,6 +18,13 @@ using unique_http = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 namespace {
 constexpr size_t MaxResponse = 4 * 1024 * 1024;
 constexpr size_t MaxIndexedTitleUnits = 1024 * 1024;
+constexpr size_t MaxCalendarEvents = 4096, MaxIcsLines = 32768, MaxIcsLineUnits = 8192, MaxComponentDepth = 32;
+constexpr ULONGLONG RequestBudgetMs = 30000;
+
+template<class String> struct ClearString {
+    String& value;
+    ~ClearString() { SecureZeroMemory(value.data(), value.size() * sizeof(typename String::value_type)); }
+};
 
 std::wstring DatePart(const SYSTEMTIME& value) {
     wchar_t output[16];
@@ -68,6 +77,8 @@ std::wstring Unescape(std::wstring_view value) {
 
 struct Event {
     std::wstring start, end, title;
+    std::wstring uid;
+    uint64_t startUtc{};
     std::wstring duration;
     bool hasDuration{};
     bool cancelled{};
@@ -161,14 +172,17 @@ bool DurationEnd(const Event& event, const SYSTEMTIME& start, std::wstring& end)
     return true;
 }
 
-bool ReadEvents(std::wstring_view ics, std::vector<Event>& events) {
+bool ReadEvents(std::wstring_view ics, std::vector<Event>& events, bool& limited) {
+    const auto limit = [&] { limited = true; return false; };
     std::vector<std::wstring> lines;
     while (!ics.empty()) {
         const auto newline = ics.find(L'\n');
         auto line = ics.substr(0, newline);
+        if (line.size() > MaxIcsLineUnits || lines.size() >= MaxIcsLines) return limit();
         ics.remove_prefix(newline == ics.npos ? ics.size() : newline + 1);
         if (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
         if (!lines.empty() && !line.empty() && (line.front() == L' ' || line.front() == L'\t')) {
+            if (lines.back().size() + line.size() > MaxIcsLineUnits) return limit();
             lines.back().append(line.substr(1));
         } else {
             lines.emplace_back(line);
@@ -192,6 +206,7 @@ bool ReadEvents(std::wstring_view ics, std::vector<Event>& events) {
         if (name == L"BEGIN" || name == L"END" || name == L"DTSTART" || name == L"DTEND" || name == L"DURATION")
             CharUpperBuffW(value.data(), static_cast<DWORD>(value.size()));
         if (name == L"BEGIN") {
+            if (components.size() >= MaxComponentDepth) return limit();
             if (components.empty()) {
                 if (value != L"VCALENDAR" || calendarSeen) return false;
                 calendarSeen = true;
@@ -212,10 +227,20 @@ bool ReadEvents(std::wstring_view ics, std::vector<Event>& events) {
                     event.end < event.start || (event.start.size() == 8 && event.end == event.start))) return false;
                 for (auto* stamp : {&event.start, &event.end})
                     if (stamp->size() > 8 && stamp->substr(13, 2) == L"60") stamp->replace(13, 2, L"59");
+                if (event.start.size() > 8) {
+                    SYSTEMTIME utc = start;
+                    if (event.start.back() != L'Z' && !TzSpecificLocalTimeToSystemTimeEx(nullptr, &start, &utc)) return false;
+                    FILETIME file{};
+                    if (!SystemTimeToFileTime(&utc, &file)) return false;
+                    ULARGE_INTEGER ticks{};
+                    ticks.LowPart = file.dwLowDateTime; ticks.HighPart = file.dwHighDateTime;
+                    event.startUtc = ticks.QuadPart;
+                }
                 const bool hasEnd = !event.end.empty();
                 event.start = LocalStamp(event.start);
                 event.end = LocalStamp(event.end);
                 if (event.start.empty() || (hasEnd && event.end.empty())) return false;
+                if (events.size() >= MaxCalendarEvents) return limit();
                 events.push_back(std::move(event));
             }
             components.pop_back();
@@ -224,6 +249,7 @@ bool ReadEvents(std::wstring_view ics, std::vector<Event>& events) {
             if (name == L"DTEND") event.end = value;
             if (name == L"DURATION") { event.duration = value; event.hasDuration = true; }
             if (name == L"SUMMARY") event.title = Unescape(value);
+            if (name == L"UID") { if (value.size() > 1024) return limit(); event.uid = value; }
             if (name == L"STATUS") event.cancelled = _wcsicmp(value.c_str(), L"CANCELLED") == 0;
         }
     }
@@ -239,6 +265,7 @@ bool OpenXml(const std::string& response, ComPtr<IXmlReader>& xml) {
     stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(response.data()), static_cast<UINT>(response.size())));
     return stream && SUCCEEDED(CreateXmlReader(IID_PPV_ARGS(&xml), nullptr)) &&
         SUCCEEDED(xml->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) &&
+        SUCCEEDED(xml->SetProperty(XmlReaderProperty_MaxElementDepth, 32)) &&
         SUCCEEDED(xml->SetInput(stream.Get()));
 }
 
@@ -268,24 +295,84 @@ bool IsCalendarCollection(const std::string& response) {
     return status == S_FALSE && calendar;
 }
 
+struct AsyncDavState {
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::atomic<DWORD> status{}, error{}, read{};
+    std::wstring headers;
+    std::string body;
+    char buffer[8192]{};
+    std::shared_ptr<AsyncDavState> keepAlive;
+    ~AsyncDavState() {
+        if (event) CloseHandle(event);
+        SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
+        SecureZeroMemory(body.data(), body.size());
+        SecureZeroMemory(buffer, sizeof(buffer));
+    }
+    void Begin() { ResetEvent(event); status = error = read = 0; }
+    bool Wait(DWORD expected, ULONGLONG deadline) {
+        const auto now = GetTickCount64();
+        if (now >= deadline || WaitForSingleObject(event, static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0) {
+            SetLastError(ERROR_WINHTTP_TIMEOUT); return false;
+        }
+        const auto completed = status.load();
+        if (completed == expected) return true;
+        SetLastError(completed == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR ? error.load() : ERROR_WINHTTP_INTERNAL_ERROR);
+        return false;
+    }
+};
+
+void CALLBACK DavStatus(HINTERNET, DWORD_PTR context, DWORD status, void* info, DWORD length) noexcept {
+    if (!context) return;
+    auto* state = reinterpret_cast<AsyncDavState*>(context);
+    if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        // WinHTTP guarantees this is the last callback. Keep both the request
+        // buffers and context alive through async cancellation until this point.
+        auto release = std::move(state->keepAlive);
+        return;
+    }
+    if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
+        state->error = info && length >= sizeof(WINHTTP_ASYNC_RESULT) ? static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError : ERROR_WINHTTP_INTERNAL_ERROR;
+    } else if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) state->read = length;
+    else if (status != WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE && status != WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) return;
+    state->status = status;
+    SetEvent(state->event);
+}
+
 std::wstring SendDav(HINTERNET server, DWORD flags, const std::wstring& path, LPCWSTR method,
-    const std::wstring& headers, std::string& body, std::string& response) {
+    const std::wstring& headers, std::string& body, std::string& response, ULONGLONG budgetMs = RequestBudgetMs) {
+    const auto state = std::make_shared<AsyncDavState>();
     unique_http request(WinHttpOpenRequest(server, method, path.c_str(), nullptr, nullptr, nullptr, flags), WinHttpCloseHandle);
+    const auto deadline = GetTickCount64() + std::min(budgetMs, RequestBudgetMs);
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-    if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return NetworkError();
-    if (!WinHttpSendRequest(request.get(), headers.c_str(), DWORD(-1), body.data(), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) ||
-        !WinHttpReceiveResponse(request.get(), nullptr)) return NetworkError();
+    if (!state->event || !request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return NetworkError();
+    DWORD revocation = WINHTTP_ENABLE_SSL_REVOCATION;
+    if ((flags & WINHTTP_FLAG_SECURE) && !WinHttpSetOption(request.get(), WINHTTP_OPTION_ENABLE_FEATURE, &revocation, sizeof(revocation))) return NetworkError();
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(state.get());
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) ||
+        WinHttpSetStatusCallback(request.get(), DavStatus, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) == WINHTTP_INVALID_STATUS_CALLBACK) return NetworkError();
+    state->keepAlive = state;
+    state->headers = headers;
+    state->body = body;
+    state->Begin();
+    if (!WinHttpSendRequest(request.get(), state->headers.c_str(), DWORD(-1), state->body.data(), static_cast<DWORD>(state->body.size()), static_cast<DWORD>(state->body.size()), context) && GetLastError() != ERROR_IO_PENDING) return NetworkError();
+    if (!state->Wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, deadline)) return NetworkError();
+    state->Begin();
+    if (!WinHttpReceiveResponse(request.get(), nullptr) && GetLastError() != ERROR_IO_PENDING) return NetworkError();
+    if (!state->Wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, deadline)) return NetworkError();
     DWORD status{}, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr)) return NetworkError();
     if (status == 401 || status == 403) return L"The CalDAV server denied access. Check your login and calendar permissions.";
     if (status != 207) return L"The CalDAV server returned HTTP " + std::to_wstring(status) + L". Check the calendar collection URL.";
     response.clear();
-    char buffer[8192];
     DWORD read{};
     do {
-        if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &read)) return NetworkError();
+        state->Begin();
+        if (!WinHttpReadData(request.get(), state->buffer, sizeof(state->buffer), nullptr) && GetLastError() != ERROR_IO_PENDING) return NetworkError();
+        if (!state->Wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, deadline)) return NetworkError();
+        read = state->read;
+        if (read > sizeof(state->buffer)) return L"The calendar response was invalid.";
         if (response.size() + read > MaxResponse) return L"The calendar response was too large.";
-        response.append(buffer, read);
+        response.append(state->buffer, read);
     } while (read);
     return {};
 }
@@ -393,7 +480,9 @@ CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range)
                     calendarData.clear();
                     inCalendar = true;
                 } else {
-                    if (!ReadEvents(calendarData, events)) return {{}, L"The calendar contains an invalid event date or duration."};
+                    bool limited = false;
+                    if (!ReadEvents(calendarData, events, limited)) return {{}, limited ?
+                        L"The calendar data exceeded safe processing limits." : L"The calendar contains an invalid event date or duration."};
                     inCalendar = false;
                     propertyHasData = true;
                 }
@@ -417,6 +506,11 @@ CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range)
         auto day = stamp < first ? range.first : DayFromKey(std::stol(stamp));
         if (!DayKey(AddDays(day, 0))) continue;
         const auto title = event.title.empty() ? L"Untitled event" : event.title;
+        if (event.startUtc && stamp >= first && std::stol(stamp) < endDay) {
+            const auto id = ReminderId(event.uid.empty() ? title : event.uid, event.startUtc);
+            if (id.empty()) return {{}, L"Couldn't prepare calendar reminder identifiers."};
+            result.timed.push_back({id, title, event.startUtc});
+        }
         for (LONG key = DayKey(day); key && key < endDay; day = AddDays(day, 1), key = DayKey(day)) {
             const auto date = DatePart(day);
             if (date != stamp && event.end <= (event.start.size() == 8 ? date : date + L"T000000")) break;
@@ -439,6 +533,11 @@ CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range) {
     }
 
     URL_COMPONENTS url{sizeof(url)};
+    if ((settings.flags & ~KnownSettingsFlags) || settings.reminderMinutes > 1440) return {{}, L"The saved connection options are invalid."};
+    const auto urlLength = wcsnlen_s(settings.url, _countof(settings.url));
+    if (!urlLength || urlLength == _countof(settings.url) ||
+        std::any_of(settings.url, settings.url + urlLength, [](wchar_t c) { return c <= L' '; }))
+        return {{}, L"Enter a calendar URL without control characters or unescaped spaces."};
     url.dwHostNameLength = url.dwUrlPathLength = url.dwExtraInfoLength = url.dwUserNameLength = url.dwPasswordLength = DWORD(-1);
     if (!WinHttpCrackUrl(settings.url, 0, 0, &url) ||
         (url.nScheme != INTERNET_SCHEME_HTTP && url.nScheme != INTERNET_SCHEME_HTTPS) ||
@@ -446,10 +545,17 @@ CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range) {
         return {{}, L"Enter an HTTP or HTTPS calendar URL without a query, fragment, or credentials."};
     }
     const std::wstring host(url.lpszHostName, url.dwHostNameLength);
+    const bool loopback = host == L"127.0.0.1" || host == L"[::1]" || host == L"::1";
+    if (url.nScheme == INTERNET_SCHEME_HTTP && !loopback && !(settings.flags & AllowInsecureHttp))
+        return {{}, L"HTTP is disabled for this connection. Use HTTPS or explicitly allow unencrypted HTTP in setup."};
     std::wstring path(url.lpszUrlPath, url.dwUrlPathLength);
     if (path.back() != L'/') path += L'/';
-    unique_http session(WinHttpOpen(L"wincal", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
+    unique_http session(WinHttpOpen(L"wincal", loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC), WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 5000, 7000)) return {{}, NetworkError()};
+    DWORD retries = 1;
+    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_CONNECT_RETRIES, &retries, sizeof(retries))) return {{}, NetworkError()};
+    DWORD tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof(tls))) return {{}, NetworkError()};
     unique_http server(WinHttpConnect(session.get(), host.c_str(), url.nPort, 0), WinHttpCloseHandle);
     if (!server) return {{}, NetworkError()};
     const DWORD flags = url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
@@ -476,13 +582,16 @@ CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range) {
     } clearHeaders{headers};
     if (settings.username[0]) {
         std::wstring login = std::wstring(settings.username) + L":" + settings.password;
+        const ClearString<std::wstring> clearLogin{login};
         const auto count = WideCharToMultiByte(CP_UTF8, 0, login.data(), static_cast<int>(login.size()), nullptr, 0, nullptr, nullptr);
         std::string utf8(count, '\0');
+        const ClearString<std::string> clearUtf8{utf8};
         WideCharToMultiByte(CP_UTF8, 0, login.data(), static_cast<int>(login.size()), utf8.data(), count, nullptr, nullptr);
         SecureZeroMemory(login.data(), login.size() * sizeof(wchar_t));
         DWORD encodedCount = 0;
         CryptBinaryToStringW(reinterpret_cast<const BYTE*>(utf8.data()), count, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &encodedCount);
         std::wstring encoded(encodedCount, L'\0');
+        const ClearString<std::wstring> clearEncoded{encoded};
         const bool converted = CryptBinaryToStringW(reinterpret_cast<const BYTE*>(utf8.data()), count, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded.data(), &encodedCount);
         SecureZeroMemory(utf8.data(), utf8.size());
         if (!converted) return {{}, L"Couldn't encode the CalDAV credentials."};

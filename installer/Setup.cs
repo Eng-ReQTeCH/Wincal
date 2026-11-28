@@ -13,6 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("wincal Setup")]
 [assembly: AssemblyProduct("wincal")]
 [assembly: AssemblyVersion(Setup.Version + ".0")]
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 internal static partial class Setup
 {
@@ -20,18 +21,21 @@ internal static partial class Setup
     // Keep the storage and registry identity used by previous installers.
     internal const string InstallId = "Win11CalendarFix";
     internal const string Launcher = "Win11CalendarNative.exe";
-    internal const string FlyoutModule = "CalendarFlyout-045.dll";
+    internal const string FlyoutModule = "CalendarFlyout-050.dll";
     const string ShellPackage = "Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy";
     internal const string Tap = "CalendarTap.dll";
-    internal const string Version = "0.4.5";
+    internal const string Version = "0.5.0";
     static readonly string[] LegacyLaunchers = { "Win11CalendarFix.exe", "Win11CalendarFix-016.exe", "Win11CalendarFix-017.exe", "Win11CalendarAgenda.exe" };
     static readonly string[] LegacyFiles = {
         Tap, "CalendarTap-016.dll", "CalendarTap-017.dll", "CalendarFlyout-030.dll", "CalendarFlyout-031.dll",
-        "CalendarFlyout-032.dll", "CalendarFlyout-040.dll", "CalendarFlyout-041.dll", "CalendarFlyout-042.dll", "CalendarFlyout-043.dll", "CalendarFlyout-044.dll"
+        "CalendarFlyout-032.dll", "CalendarFlyout-040.dll", "CalendarFlyout-041.dll", "CalendarFlyout-042.dll", "CalendarFlyout-043.dll", "CalendarFlyout-044.dll", "CalendarFlyout-045.dll"
     };
     internal const string SettingsFile = "settings.bin";
     internal const string UninstallDriver = "Uninstall.cmd";
     internal const string InstalledSetup = "Setup.exe";
+    internal const string ReminderAppId = "wincal.Calendar.Reminders";
+    internal const string ReminderActivator = "{31919531-6065-48B8-AC45-121AAABCF050}";
+    internal const uint AllowHttp = 1, RemindersOn = 2, SoundOn = 4, ShowTitles = 8;
     internal const string WindowsRegistry = @"Software\Microsoft\Windows\CurrentVersion";
 #if arm64
     const ushort Architecture = 0xaa64;
@@ -101,8 +105,48 @@ internal static partial class Setup
         }
     }
 
-    internal static void WriteSettings(string path, string url, string user, string password, bool demo)
+    internal sealed class SavedSettings
     {
+        internal string Url, User, Password;
+        internal bool Demo;
+        internal uint Flags = RemindersOn | SoundOn, Minutes = 5;
+    }
+
+    static void VerifyDataPath(string path)
+    {
+        string parent = Path.GetDirectoryName(Path.GetFullPath(path));
+        if ((File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0 ||
+            (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
+            throw new IOException("A settings or application file is a symbolic link or reparse point.");
+    }
+
+    internal static SavedSettings ReadSavedSettings(string path)
+    {
+        VerifyDataPath(path);
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length <= 0 || info.Length > 32768) throw new IOException("The saved settings could not be read.");
+        byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+        try
+        {
+            if (clear.Length != 5636 && clear.Length != 5644) throw new IOException("The saved settings have an unknown format.");
+            if (clear[4094] != 0 || clear[4095] != 0 || clear[4606] != 0 || clear[4607] != 0 || clear[5630] != 0 || clear[5631] != 0 ||
+                BitConverter.ToUInt32(clear, 5632) > 1) throw new IOException("The saved settings are invalid.");
+            var value = new SavedSettings { Url = Encoding.Unicode.GetString(clear, 0, 4096).TrimEnd('\0'),
+                User = Encoding.Unicode.GetString(clear, 4096, 512).TrimEnd('\0'), Password = Encoding.Unicode.GetString(clear, 4608, 1024).TrimEnd('\0'),
+                Demo = clear[5632] != 0 };
+            if (clear.Length == 5644) { value.Flags = BitConverter.ToUInt32(clear, 5636); value.Minutes = BitConverter.ToUInt32(clear, 5640); }
+            if ((value.Flags & ~15u) != 0 || value.Minutes > 1440 || value.Url.Contains("\0") || value.User.Contains("\0") || value.Password.Contains("\0"))
+                throw new IOException("The saved settings are invalid.");
+            return value;
+        }
+        finally { Array.Clear(clear, 0, clear.Length); }
+    }
+
+    internal static void WriteSettings(string path, string url, string user, string password, bool demo,
+        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5)
+    {
+        if (url.Contains("\0") || user.Contains("\0") || password.Contains("\0") || minutes > 1440 || url.IndexOfAny(new[] { '\r', '\n', '\t' }) >= 0)
+            throw new ArgumentException("The connection or reminder settings contain an invalid value.");
         url = url.Trim();
         if (demo) url = user = password = "";
         else
@@ -113,19 +157,78 @@ internal static partial class Setup
                 uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
                 throw new ArgumentException("Enter the HTTP or HTTPS URL of your CalDAV calendar collection.");
             url = uri.AbsoluteUri;
+            bool loopback = uri.Host == "127.0.0.1" || uri.Host == "[::1]" || uri.Host == "::1";
+            if (uri.Scheme == Uri.UriSchemeHttp && !loopback && !allowHttp)
+                throw new ArgumentException("Use HTTPS, or explicitly allow unencrypted HTTP. HTTP exposes your login and calendar data in transit.");
             if (user.Contains(":") || (user.Length == 0 && password.Length != 0)) throw new ArgumentException("Enter a valid username.");
         }
         if (url.Length >= 2048 || user.Length >= 256 || password.Length >= 512) throw new ArgumentException("The URL or login is too long.");
-        byte[] clear = new byte[5636];
+        byte[] clear = new byte[5644];
         try
         {
             Encoding.Unicode.GetBytes(url, 0, url.Length, clear, 0);
             Encoding.Unicode.GetBytes(user, 0, user.Length, clear, 4096);
             Encoding.Unicode.GetBytes(password, 0, password.Length, clear, 4608);
             clear[5632] = demo ? (byte)1 : (byte)0;
-            File.WriteAllBytes(path, ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser));
+            uint flags = (allowHttp ? AllowHttp : 0) | (reminders ? RemindersOn : 0) | (sound ? SoundOn : 0) | (showTitles ? ShowTitles : 0);
+            Array.Copy(BitConverter.GetBytes(flags), 0, clear, 5636, 4);
+            Array.Copy(BitConverter.GetBytes(minutes), 0, clear, 5640, 4);
+            VerifyDataPath(path);
+            string staged = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)), Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                byte[] encrypted = ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser);
+                using (var file = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { file.Write(encrypted, 0, encrypted.Length); file.Flush(true); }
+                VerifyDataPath(path);
+                ReplaceFile(staged, path);
+            }
+            finally { File.Delete(staged); }
         }
         finally { Array.Clear(clear, 0, clear.Length); }
+    }
+
+    internal static byte[] ConnectionEntropy(SavedSettings settings)
+    {
+        byte[] identity = Encoding.Unicode.GetBytes(settings.Url + "\0" + settings.User + "\0" + (settings.Demo ? "1" : "0") + "\0" + "0");
+        try
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(identity);
+                var hex = new StringBuilder(64);
+                foreach (byte part in hash) hex.Append(part.ToString("x2"));
+                return Encoding.Unicode.GetBytes(hex.ToString());
+            }
+        }
+        finally { Array.Clear(identity, 0, identity.Length); }
+    }
+
+    internal static void MigrateCache(string oldSettingsPath, string cache, SavedSettings next)
+    {
+        if (!File.Exists(oldSettingsPath) || !File.Exists(cache)) return;
+        var previous = ReadSavedSettings(oldSettingsPath);
+        if (previous.Url != next.Url || previous.User != next.User || previous.Demo != next.Demo) return;
+        VerifyDataPath(cache);
+        if (new FileInfo(cache).Length > 8 * 1024 * 1024) return;
+        byte[] encrypted = File.ReadAllBytes(cache), clear = null;
+        byte[] entropy = ConnectionEntropy(next);
+        try
+        {
+            try { clear = ProtectedData.Unprotect(encrypted, entropy, DataProtectionScope.CurrentUser); return; }
+            catch (CryptographicException) { }
+            try { clear = ProtectedData.Unprotect(encrypted, File.ReadAllBytes(oldSettingsPath), DataProtectionScope.CurrentUser); }
+            catch (CryptographicException) { return; }
+            string staged = Path.Combine(Path.GetDirectoryName(cache), Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                encrypted = ProtectedData.Protect(clear, entropy, DataProtectionScope.CurrentUser);
+                using (var file = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { file.Write(encrypted, 0, encrypted.Length); file.Flush(true); }
+                VerifyDataPath(cache);
+                ReplaceFile(staged, cache);
+            }
+            finally { File.Delete(staged); }
+        }
+        finally { if (clear != null) Array.Clear(clear, 0, clear.Length); }
     }
 
     internal static void Extract(string filename, string destination)
@@ -174,7 +277,8 @@ internal static partial class Setup
         return stopped;
     }
 
-    internal static bool Install(string root, string registry, string url, string user, string password, bool demo)
+    internal static bool Install(string root, string registry, string url, string user, string password, bool demo,
+        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5)
     {
         VerifyDirectory(root);
         using (RegistryKey pending = Registry.CurrentUser.OpenSubKey(registry + @"\RunOnce"))
@@ -191,8 +295,9 @@ internal static partial class Setup
         bool restartOnFailure = false;
         try
         {
-            WriteSettings(temporary, url, user, password, demo);
+            WriteSettings(temporary, url, user, password, demo, allowHttp, reminders, sound, showTitles, minutes);
             restartOnFailure = Publish(root, registry);
+            if (existing) MigrateCache(settings, Path.Combine(root, "events.bin"), ReadSavedSettings(temporary));
             ReplaceFile(temporary, settings);
             committed = true;
             return existing;
@@ -274,6 +379,7 @@ internal static partial class Setup
                 startup.SetValue(InstallId, Quote(launcher) + " --background");
             wasRunning = StopLauncher(root);
             ReplaceFile(stagedLauncher, launcher);
+            if (registry == WindowsRegistry) RegisterNotifications(root);
         }
         catch
         {
@@ -311,6 +417,7 @@ internal static partial class Setup
     internal static bool Undo(string root, string registry)
     {
         VerifyDirectory(root);
+        if (registry == WindowsRegistry) { StopLauncher(root); RemoveNotifications(root); }
         using (RegistryKey startup = Registry.CurrentUser.OpenSubKey(registry + @"\Run", true))
             if (startup != null) startup.DeleteValue(InstallId, false);
         bool removed = RemoveFiles(root);
@@ -334,7 +441,38 @@ internal static partial class Setup
         if (Directory.Exists(root)) File.Delete(Path.Combine(root, SettingsFile));
         StopLauncher(root);
         foreach (string file in LegacyLaunchers) StopLauncher(root, file);
-        return RemoveKnownFiles(root, new[] { Launcher, FlyoutModule, "events.bin", "events.bin.tmp", "status.txt" }) & RemoveLegacyFiles(root);
+        return RemoveKnownFiles(root, new[] { Launcher, FlyoutModule, "events.bin", "events.bin.tmp", "status.txt", "reminder-state.bin" }) & RemoveLegacyFiles(root);
+    }
+
+    static void NotificationCommand(string root, string argument)
+    {
+        string launcher = Path.Combine(root, Launcher);
+        VerifyDataPath(launcher);
+        using (Process process = Process.Start(new ProcessStartInfo(launcher, argument) { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            if (!process.WaitForExit(15000)) { process.Kill(); throw new IOException("Notification registration timed out."); }
+            if (process.ExitCode != 0) throw new IOException("Windows notification registration could not be updated.");
+        }
+    }
+
+    static void RegisterNotifications(string root)
+    {
+        using (var server = Registry.CurrentUser.CreateSubKey(@"Software\Classes\CLSID\" + ReminderActivator + @"\LocalServer32"))
+            server.SetValue("", Quote(Path.Combine(root, Launcher)) + " --toast-server");
+        using (var identity = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + ReminderAppId))
+        {
+            identity.SetValue("DisplayName", Name);
+            identity.SetValue("CustomActivator", ReminderActivator);
+        }
+        NotificationCommand(root, "--register-notifications");
+    }
+
+    static void RemoveNotifications(string root)
+    {
+        try { if (File.Exists(Path.Combine(root, Launcher)) && File.Exists(Path.Combine(root, FlyoutModule))) NotificationCommand(root, "--unregister-notifications"); }
+        catch (IOException) { } // A damaged shortcut must not prevent uninstall.
+        Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\CLSID\" + ReminderActivator, false);
+        Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\AppUserModelId\" + ReminderAppId, false);
     }
 
     static bool RemoveKnownFiles(string root, string[] names)

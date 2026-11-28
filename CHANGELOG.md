@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0] - 2026-11-28
+
+### Added
+
+- Windows reminders for timed events, five minutes before the start by default. Setup controls the lead time, sound, reminder enablement, and whether event titles appear. All-day events do not trigger reminders.
+- Private notification content by default, a test-reminder action after installation, encrypted offline event timing, persistent duplicate prevention, and a three-per-minute notification limit.
+- Background synchronization while the flyout is closed, so reminders follow event updates. Removed or rescheduled events no longer generate the earlier reminder after a successful sync.
+
+### Security
+
+- HTTPS by default, TLS 1.2/1.3 with certificate and revocation validation, explicit remote HTTP consent, and proxy bypass for literal-loopback connections.
+- Bounded response-header/body reception, XML and iCalendar allocation/depth/event limits, and validation of shared agenda snapshots before copying or rendering.
+- Reparse-point checks, uniquely created atomic data-file writes, credential-temporary cleanup, and safer encrypted settings updates.
+- An explicit security model documenting HTTP, unsigned distribution, same-user compromise, and notification-delivery limitations.
+
+### Compatibility and upgrade
+
+- Read older encrypted settings and migrate existing caches. Reminder preference changes preserve the same connection's offline cache; different accounts remain isolated.
+- Remote HTTP connections need an explicit **Allow unencrypted HTTP** choice in setup. Choose **Save settings** to save consent and reminder preferences; **Keep settings** preserves previously saved options.
+- Windows notification permissions, Do Not Disturb, and sound settings remain in control. The background launcher must be running and Windows awake; reminders are not a guaranteed wake-up alarm service.
+
 ## [0.4.5] - 2026-11-26
 
 ### Fixed
@@ -49,6 +70,7 @@ The installers remain unsigned. SHA-256 checksums are available with the release
 - Open cached dates immediately and retain access to saved events offline.
 - Provide x64 and native ARM64 installers, with saved settings and event-cache migration from Win11CalendarFix.
 
+[0.5.0]: https://github.com/Eng-ReQTeCH/Wincal/compare/v0.4.5...v0.5.0
 [0.4.5]: https://github.com/Eng-ReQTeCH/Wincal/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/Eng-ReQTeCH/Wincal/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Eng-ReQTeCH/Wincal/releases/tag/v0.4.3
