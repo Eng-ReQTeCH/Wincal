@@ -2,7 +2,7 @@
 #include "agenda.h"
 
 inline constexpr GUID FlyoutTap{0x144ada1e, 0x6065, 0x48b8, {0xa4, 0x45, 0x2e, 0xcb, 0x38, 0x27, 0x18, 0xf5}};
-inline constexpr ULONGLONG FlyoutProtocol = 0x57494E43414C3035ULL;
+inline constexpr ULONGLONG FlyoutProtocol = 0x57494E43414C3036ULL;
 
 struct FlyoutState {
     ULONGLONG protocol, nonce[2];
@@ -13,7 +13,6 @@ struct FlyoutState {
     volatile LONG requestedDay;
     volatile LONG visibleDay;
     volatile LONG agendaRevision;
-    volatile LONG refreshRequested;
     volatile LONG error;
     volatile LONG cachedSelection;
     SharedAgenda agenda;

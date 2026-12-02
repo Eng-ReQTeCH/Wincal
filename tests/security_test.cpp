@@ -88,19 +88,21 @@ int main() {
         check(elapsed < 1000 && deferred, "Shell mutex contention must defer publication without blocking reminder scheduling");
         sync.Tick(*state, mutex.get(), false);
         check(state->agendaRevision != 0, "A deferred publication must be retried after shell mutex contention ends");
-        const auto waitForSync = [&](uint64_t previous) {
+        const auto waitForSync = [&](uint64_t previous, bool isOpen) {
             const auto deadline = GetTickCount64() + 2000;
             do {
-                sync.Tick(*state, mutex.get(), false);
+                sync.Tick(*state, mutex.get(), isOpen);
                 if (state->agenda.index.home.lastSuccess > previous) return true;
                 Sleep(10);
             } while (GetTickCount64() < deadline);
             return false;
         };
-        check(waitForSync(0), "The initial demo synchronization must publish a success timestamp");
+        check(waitForSync(0, false), "The initial demo synchronization must publish a success timestamp");
         const auto firstSuccess = state->agenda.index.home.lastSuccess;
-        InterlockedExchange(&state->refreshRequested, 1);
-        check(waitForSync(firstSuccess), "A manual request must start a new synchronization before the scheduled poll");
+        check(waitForSync(firstSuccess, true), "Opening the flyout must refresh before the scheduled poll");
+        const auto openedSuccess = state->agenda.index.home.lastSuccess;
+        sync.Tick(*state, mutex.get(), false);
+        check(waitForSync(openedSuccess, true), "Reopening the flyout must start another refresh");
     }
     fs::remove(directory / L"absent.bin");
     {

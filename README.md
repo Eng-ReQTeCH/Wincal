@@ -27,7 +27,7 @@
 
 The installers are unsigned. See the [latest release](https://github.com/Eng-ReQTeCH/Wincal/releases/latest) for SHA-256 checksums and release notes.
 
-**New in 0.6.0:** event times and expandable details, manual refresh, and CalDAV discovery for up to four calendars. See the [changelog](CHANGELOG.md) and [security model](SECURITY.md).
+**New in 0.7.0:** the flyout shows cached events and checks for updates automatically when opened. See the [changelog](CHANGELOG.md) and [security model](SECURITY.md).
 
 ## Features
 

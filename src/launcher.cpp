@@ -1,5 +1,4 @@
 #include "cache.h"
-#include <utility>
 #include "flyout.h"
 #include "attachment.h"
 #include "reminder.h"
@@ -123,9 +122,7 @@ public:
             homeRange = {AddDays(date, -CacheDaysBeforeToday), AddDays(date, CacheDaysAfterToday + 1)};
             refreshHome = dirty = true;
         }
-        const bool requested = InterlockedExchange(&state.refreshRequested, 0) != 0;
-        if (requested) manualDay = ReadShared(state.requestedDay);
-        if (opened || requested || now >= nextRefresh) {
+        if (opened || now >= nextRefresh) {
             refreshHome = true;
             refreshExtra = isOpen;
             failedExtra = {};
@@ -144,9 +141,7 @@ public:
                 const auto outsideHome = [this](LONG day) {
                     return day && (day < DayKey(homeRange.first) || day >= DayKey(homeRange.end));
                 };
-                const LONG requestedDay = std::exchange(manualDay, 0L);
-                const LONG distant = outsideHome(requestedDay) ? requestedDay :
-                    (outsideHome(visible) ? visible : (outsideHome(selected) ? selected : 0));
+                const LONG distant = outsideHome(visible) ? visible : (outsideHome(selected) ? selected : 0);
                 if (distant && !failedExtra.Contains(distant) && (refreshExtra || !extra.Contains(distant))) {
                     refreshExtra = false;
                     const auto date = DayFromKey(distant);
@@ -234,13 +229,13 @@ private:
     std::wstring homeError, extraError;
     CalendarRange homeRange{}, requestedRange{};
     std::future<CalendarSnapshot> pending;
-    LONG today{}, manualDay{};
+    LONG today{};
     ULONGLONG nextRefresh{}, nextCacheCheckpoint{};
     bool wasOpen{}, refreshHome{}, refreshExtra{}, requestIsHome{}, dirty{true};
 };
 
-constexpr wchar_t BuildStatus[] = L"wincal 0.6.0.";
-constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-060.dll";
+constexpr wchar_t BuildStatus[] = L"wincal 0.7.0.";
+constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-070.dll";
 
 class Reminders {
 public:

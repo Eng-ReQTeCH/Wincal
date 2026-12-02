@@ -372,7 +372,7 @@ internal static class InstallerTest
                 CheckShellAccess(module, settings);
                 // Simulate an upgrade while the shell still holds the previous
                 // version of the DLL. A new filename must carry the new code.
-                const string oldModuleName = "CalendarFlyout-045.dll";
+                const string oldModuleName = "CalendarFlyout-060.dll";
                 string oldModule = Path.Combine(root, oldModuleName);
                 File.WriteAllText(oldModule, "previous version fixture");
                 File.Delete(module);

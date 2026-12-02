@@ -79,7 +79,6 @@ struct Panel : std::enable_shared_from_this<Panel> {
     ScrollViewer agendaScroll{nullptr};
     Windows::Foundation::IInspectable originalContent{nullptr};
     ScrollBarVisibility originalVertical{};
-    TextBlock syncStatus{nullptr};
     StackPanel eventRows{nullptr};
     std::wstring renderedAgenda;
     DispatcherTimer timer{nullptr};
@@ -171,23 +170,6 @@ struct Panel : std::enable_shared_from_this<Panel> {
                 eventRows.Children().Append(details);
             }
         }
-        const auto& coverage = agenda.home.Contains(day) ? agenda.home : agenda.extra;
-        const uint64_t stamp = coverage.Contains(day) ? coverage.lastSuccess : 0;
-        std::wstring label = L"Last successful sync unavailable";
-        if (stamp) {
-            const FILETIME file{static_cast<DWORD>(stamp), static_cast<DWORD>(stamp >> 32)};
-            SYSTEMTIME utc{}, local{};
-            wchar_t date[128]{}, time[128]{};
-            if (FileTimeToSystemTime(&file, &utc) && SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc, &local) &&
-                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, date, 128, nullptr) &&
-                GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, nullptr, time, 128)) {
-                label = L"Last synced ";
-                label += date;
-                label += L" ";
-                label += time;
-            }
-        }
-        if (syncStatus && syncStatus.Text() != hstring{label}) syncStatus.Text(hstring{label});
     }
 
     void RestoreDay(const CalendarViewDayItem& item, const Windows::Foundation::IInspectable& previous) {
@@ -262,16 +244,6 @@ struct Panel : std::enable_shared_from_this<Panel> {
         title.Text(L"Events");
         title.FontWeight({600});
         content.Children().Append(title);
-        Button refresh;
-        refresh.Content(box_value(L"Refresh calendar"));
-        refresh.Click([weak = weak_from_this()](auto, auto) {
-            if (const auto self = weak.lock(); self && self->session->Active())
-                InterlockedExchange(&self->session->shared->refreshRequested, 1);
-        });
-        content.Children().Append(refresh);
-        syncStatus = TextBlock();
-        syncStatus.TextWrapping(TextWrapping::Wrap);
-        content.Children().Append(syncStatus);
         content.Margin({16, 8, 16, 12});
         agendaScroll = ScrollViewer();
         agendaScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
@@ -341,7 +313,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
     }
 };
 
-UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.060"); return value; }
+UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.070"); return value; }
 std::atomic<std::shared_ptr<Session>> probing;
 
 LRESULT CALLBACK OnFlyoutThread(int code, WPARAM sent, LPARAM data) noexcept {

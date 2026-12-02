@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.0] - 2026-12-03
+
+- Show cached events immediately and check for updates each time the flyout opens. Removed the manual refresh button and last-sync line.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
