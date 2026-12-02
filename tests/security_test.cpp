@@ -54,13 +54,20 @@ int main() {
     DATA_BLOB stableEntropy{static_cast<DWORD>(stable.size()), stable.data()}, legacyEntropy{static_cast<DWORD>(legacy.size()), legacy.data()};
     const auto cachedPath = directory / L"events.bin";
     const CachedCalendar cached{20261101, DayKey(AddDays(DayFromKey(20261101), 271)), {{20261128, {L"Fixture event"}}}};
-    check(SaveCalendarCache(cachedPath, legacyEntropy, cached), "A prior-version encrypted cache should be writable");
+    std::wstring legacyData = std::to_wstring(cached.first) + L" " + std::to_wstring(cached.end) + L"\n20261128\tFixture event\n";
+    DATA_BLOB legacyPlain{static_cast<DWORD>(legacyData.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(legacyData.data())};
+    DATA_BLOB legacyEncrypted{};
+    check(CryptProtectData(&legacyPlain, nullptr, &legacyEntropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &legacyEncrypted) &&
+        WriteDataFile(cachedPath, legacyEncrypted.pbData, legacyEncrypted.cbData),
+        "A prior-version encrypted cache should be writable");
+    if (legacyEncrypted.pbData) LocalFree(legacyEncrypted.pbData);
+    const std::vector<std::wstring> noAdditional;
     const auto logPath = directory / L"migration.txt";
     {
         Settings demo;
         demo.demo = 1;
         std::wofstream status(logPath);
-        CalendarSync sync(demo, directory / L"absent.bin", stableEntropy, status);
+        CalendarSync sync(demo, noAdditional, directory / L"absent.bin", stableEntropy, status);
         const Handle mutex(CreateMutexW(nullptr, FALSE, nullptr));
         const Handle held(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         const Handle release(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -81,11 +88,24 @@ int main() {
         check(elapsed < 1000 && deferred, "Shell mutex contention must defer publication without blocking reminder scheduling");
         sync.Tick(*state, mutex.get(), false);
         check(state->agendaRevision != 0, "A deferred publication must be retried after shell mutex contention ends");
+        const auto waitForSync = [&](uint64_t previous) {
+            const auto deadline = GetTickCount64() + 2000;
+            do {
+                sync.Tick(*state, mutex.get(), false);
+                if (state->agenda.index.home.lastSuccess > previous) return true;
+                Sleep(10);
+            } while (GetTickCount64() < deadline);
+            return false;
+        };
+        check(waitForSync(0), "The initial demo synchronization must publish a success timestamp");
+        const auto firstSuccess = state->agenda.index.home.lastSuccess;
+        InterlockedExchange(&state->refreshRequested, 1);
+        check(waitForSync(firstSuccess), "A manual request must start a new synchronization before the scheduled poll");
     }
     fs::remove(directory / L"absent.bin");
     {
         std::wofstream status(logPath);
-        CalendarSync migration(restored, cachedPath, stableEntropy, status, legacyEntropy);
+        CalendarSync migration(restored, noAdditional, cachedPath, stableEntropy, status, legacyEntropy);
     }
     check(LoadCalendarCache(cachedPath, stableEntropy).days == cached.days, "A legacy cache must migrate without requiring an online refresh");
     account.flags = RemindersEnabled;

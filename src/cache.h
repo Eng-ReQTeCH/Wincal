@@ -11,6 +11,7 @@ struct CachedCalendar {
     LONG first{}, end{};
     std::map<LONG, std::vector<std::wstring>> days;
     std::vector<TimedEvent> timed;
+    uint64_t lastSuccess{};
 
     bool Contains(LONG day) const { return first <= day && day < end; }
 };

@@ -18,7 +18,7 @@ Event titles are displayed as text. They cannot select notification actions, lau
 
 ## Storage and credentials
 
-Windows DPAPI protects settings, cached event data, and reminder history for the current Windows user. Cache and reminder state are bound to the calendar connection. Preference changes preserve the same account's offline cache; changing accounts prevents reuse. Saved passwords are reused by setup only for the same URL and username.
+Windows DPAPI protects settings, cached event data, and reminder history for the current Windows user. The encrypted agenda cache includes available event locations and descriptions. The launcher sends bounded agenda content, including these details, to the shell through the private shared-memory mapping so the flyout can display it. Cache and reminder state are bound to the calendar connection. Preference changes preserve the same account's offline cache; changing accounts prevents reuse. Setup reuses saved passwords for the same connection or a calendar explicitly chosen through same-origin discovery for that account. Discovery and multiple-calendar requests stay on the configured scheme, host, and port.
 
 Native data reads reject final-component reparse points and enforce byte limits. Writes use uniquely created staging files and atomic replacement. Parent-directory checks reject unexpected direct reparse points. These are safeguards within a trusted per-user installation directory, not complete protection against a process that can concurrently replace arbitrary ancestor directories.
 

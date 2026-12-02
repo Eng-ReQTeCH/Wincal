@@ -1,4 +1,5 @@
 #include "cache.h"
+#include <utility>
 #include "flyout.h"
 #include "attachment.h"
 #include "reminder.h"
@@ -22,28 +23,47 @@ struct ComApartment {
     ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
 };
 
-bool ReadSettings(const fs::path& path, Settings& settings, std::vector<BYTE>* cacheContext = nullptr, std::vector<BYTE>* legacyContext = nullptr) {
+bool ReadSettings(const fs::path& path, Settings& settings, std::vector<BYTE>* cacheContext = nullptr,
+    std::vector<BYTE>* legacyContext = nullptr, std::vector<std::wstring>* additional = nullptr) {
     settings = Settings{};
     auto bytes = ReadDataFile(path, 32768);
     if (bytes.empty()) return false;
     DATA_BLOB encrypted{static_cast<DWORD>(bytes.size()), bytes.data()}, clear{};
     struct EraseData { DATA_BLOB& blob; ~EraseData() { if (blob.pbData) { SecureZeroMemory(blob.pbData, blob.cbData); LocalFree(blob.pbData); } } } eraseData{clear};
     if (!CryptUnprotectData(&encrypted, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear)) return false;
-    const bool knownSize = clear.cbData == sizeof(Settings) || clear.cbData == LegacySettingsSize;
-    if (knownSize) memcpy(&settings, clear.pbData, clear.cbData);
+    const bool legacy = clear.cbData == LegacySettingsSize;
+    const bool current = clear.cbData >= sizeof(Settings) && clear.cbData <= 18000 && !(clear.cbData % sizeof(wchar_t));
+    if (legacy || current) memcpy(&settings, clear.pbData, legacy ? LegacySettingsSize : sizeof(Settings));
+    std::vector<std::wstring> calendars;
+    if (current && clear.cbData > sizeof(Settings)) {
+        const auto* start = reinterpret_cast<const wchar_t*>(clear.pbData + sizeof(Settings));
+        std::wstring_view remainder(start, (clear.cbData - sizeof(Settings)) / sizeof(wchar_t));
+        if (settings.demo || remainder.back() == L'\n') return false;
+        while (!remainder.empty()) {
+            const auto split = remainder.find(L'\n');
+            const auto url = remainder.substr(0, split);
+            if (url.empty() || url.size() >= std::size(settings.url) || calendars.size() == 3 ||
+                std::any_of(url.begin(), url.end(), [](wchar_t value) { return value <= L' ' || value == L'\\'; })) return false;
+            calendars.emplace_back(url);
+            remainder.remove_prefix(split == remainder.npos ? remainder.size() : split + 1);
+        }
+    }
     const auto paddedString = [](const auto& value) {
         const auto end = std::find(std::begin(value), std::end(value), L'\0');
         return end != std::end(value) && std::all_of(end, std::end(value), [](wchar_t c) { return c == L'\0'; });
     };
-    const bool valid = knownSize && paddedString(settings.url) && paddedString(settings.username) &&
+    const bool valid = (legacy || current) && paddedString(settings.url) && paddedString(settings.username) &&
         paddedString(settings.password) && settings.demo <= 1 && !(settings.flags & ~KnownSettingsFlags) && settings.reminderMinutes <= 1440;
     if (valid && cacheContext) {
-        const auto key = ReminderId(std::wstring(settings.url) + L'\0' + settings.username + L'\0' + (settings.demo ? L"1" : L"0"), 0);
+        auto identity = std::wstring(settings.url) + L'\0' + settings.username + L'\0' + (settings.demo ? L"1" : L"0");
+        for (size_t i = 0; i < calendars.size(); ++i) identity += (i == 0 ? L'\0' : L'\n') + calendars[i];
+        const auto key = ReminderId(identity, 0);
         if (key.empty()) return false;
         const auto* first = reinterpret_cast<const BYTE*>(key.data());
         cacheContext->assign(first, first + key.size() * sizeof(wchar_t));
     }
     if (valid && legacyContext) *legacyContext = std::move(bytes);
+    if (valid && additional) *additional = std::move(calendars);
     return valid;
 }
 
@@ -78,12 +98,13 @@ constexpr int ExtraDaysBefore = 62, ExtraDaysAfter = 62;
 
 class CalendarSync {
 public:
-    CalendarSync(const Settings& settings, fs::path cacheFile, DATA_BLOB entropy, std::wofstream& status, DATA_BLOB legacyEntropy = {})
-        : settings(settings), cacheFile(std::move(cacheFile)), entropy(entropy), status(status),
+    CalendarSync(const Settings& settings, const std::vector<std::wstring>& additional, fs::path cacheFile, DATA_BLOB entropy, std::wofstream& status, DATA_BLOB legacyEntropy = {})
+        : settings(settings), additional(additional), cacheFile(std::move(cacheFile)), entropy(entropy), status(status),
           home(LoadCalendarCache(this->cacheFile, entropy)) {
         if (!home.first && legacyEntropy.cbData) {
             home = LoadCalendarCache(this->cacheFile, legacyEntropy);
-            if (home.first) saveNeeded = !SaveCalendarCache(this->cacheFile, entropy, home);
+            if (home.first && !SaveCalendarCache(this->cacheFile, entropy, home))
+                status << L"Could not migrate the calendar cache.\n";
         }
         if (home.first) status << L"Loaded the saved cache for " << home.days.size() << L" event dates.\n";
     }
@@ -102,7 +123,9 @@ public:
             homeRange = {AddDays(date, -CacheDaysBeforeToday), AddDays(date, CacheDaysAfterToday + 1)};
             refreshHome = dirty = true;
         }
-        if (opened || now >= nextRefresh) {
+        const bool requested = InterlockedExchange(&state.refreshRequested, 0) != 0;
+        if (requested) manualDay = ReadShared(state.requestedDay);
+        if (opened || requested || now >= nextRefresh) {
             refreshHome = true;
             refreshExtra = isOpen;
             failedExtra = {};
@@ -121,7 +144,9 @@ public:
                 const auto outsideHome = [this](LONG day) {
                     return day && (day < DayKey(homeRange.first) || day >= DayKey(homeRange.end));
                 };
-                const LONG distant = outsideHome(visible) ? visible : (outsideHome(selected) ? selected : 0);
+                const LONG requestedDay = std::exchange(manualDay, 0L);
+                const LONG distant = outsideHome(requestedDay) ? requestedDay :
+                    (outsideHome(visible) ? visible : (outsideHome(selected) ? selected : 0));
                 if (distant && !failedExtra.Contains(distant) && (refreshExtra || !extra.Contains(distant))) {
                     refreshExtra = false;
                     const auto date = DayFromKey(distant);
@@ -136,10 +161,10 @@ private:
     void StartRequest(CalendarRange range, bool forHome) {
         requestIsHome = forHome;
         requestedRange = range;
-        pending = std::async(std::launch::async, [settings = &settings, range] {
+        pending = std::async(std::launch::async, [settings = &settings, additional = &additional, range] {
             const ComApartment apartment;
             if (FAILED(apartment.result)) return CalendarSnapshot{{}, L"Could not initialize calendar sync."};
-            return QueryCalendar(*settings, range);
+            return QueryCalendars(*settings, *additional, range);
         });
     }
 
@@ -153,19 +178,37 @@ private:
             if (!error.empty()) status << error << L'\n';
         }
         CachedCalendar resolved{DayKey(requestedRange.first), DayKey(requestedRange.end), std::move(result.days), std::move(result.timed)};
-        if (!error.empty()) {
+        if (!error.empty() && !result.synchronizedCalendars) {
             if (!requestIsHome) failedExtra = std::move(resolved);
             return;
         }
         auto& target = requestIsHome ? home : extra;
-        const bool changed = target.first != resolved.first || target.end != resolved.end || target.days != resolved.days || target.timed != resolved.timed;
-        if (changed) {
-            target = std::move(resolved);
-            dirty = true;
+        if (result.failedCalendars) {
+            const auto failed = [&](unsigned number) { return number && (result.failedCalendars & (1u << (number - 1))); };
+            for (const auto& [day, entries] : target.days) {
+                if (!resolved.Contains(day)) continue;
+                for (const auto& entry : entries)
+                    if (failed(CalendarNumber(entry))) resolved.days[day].push_back(entry);
+            }
+            for (const auto& event : target.timed)
+                if (failed(event.calendarNumber)) resolved.timed.push_back(event);
+            if (target.first == resolved.first && target.end == resolved.end) resolved.lastSuccess = target.lastSuccess;
+        } else {
+            FILETIME completed{};
+            GetSystemTimeAsFileTime(&completed);
+            resolved.lastSuccess = (static_cast<uint64_t>(completed.dwHighDateTime) << 32) | completed.dwLowDateTime;
         }
+        const bool changed = target.first != resolved.first || target.end != resolved.end ||
+            target.days != resolved.days || target.timed != resolved.timed;
+        target = std::move(resolved);
+        dirty = true;
         if (requestIsHome) {
-            saveNeeded = (changed || saveNeeded) && !SaveCalendarCache(cacheFile, entropy, home);
-            if (saveNeeded) status << L"Could not save the calendar cache.\n";
+            const auto now = GetTickCount64();
+            if (changed || now >= nextCacheCheckpoint) {
+                const bool saved = SaveCalendarCache(cacheFile, entropy, home);
+                if (!saved) status << L"Could not save the calendar cache.\n";
+                nextCacheCheckpoint = now + (saved ? 30 * RefreshIntervalMs : RefreshIntervalMs);
+            }
             status << L"Checked CalDAV. Cached " << home.days.size() << L" event dates.\n";
         }
     }
@@ -183,6 +226,7 @@ private:
     }
 
     const Settings& settings;
+    const std::vector<std::wstring>& additional;
     const fs::path cacheFile;
     const DATA_BLOB entropy;
     std::wofstream& status;
@@ -190,13 +234,13 @@ private:
     std::wstring homeError, extraError;
     CalendarRange homeRange{}, requestedRange{};
     std::future<CalendarSnapshot> pending;
-    LONG today{};
-    ULONGLONG nextRefresh{};
-    bool wasOpen{}, refreshHome{}, refreshExtra{}, requestIsHome{}, dirty{true}, saveNeeded{};
+    LONG today{}, manualDay{};
+    ULONGLONG nextRefresh{}, nextCacheCheckpoint{};
+    bool wasOpen{}, refreshHome{}, refreshExtra{}, requestIsHome{}, dirty{true};
 };
 
-constexpr wchar_t BuildStatus[] = L"wincal 0.5.0.";
-constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-050.dll";
+constexpr wchar_t BuildStatus[] = L"wincal 0.6.0.";
+constexpr wchar_t FlyoutModule[] = L"CalendarFlyout-060.dll";
 
 class Reminders {
 public:
@@ -309,14 +353,15 @@ int Watch(const fs::path& root) {
     const auto settingsFile = root / L"settings.bin";
     Settings settings;
     std::vector<BYTE> cacheContext, legacyContext;
+    std::vector<std::wstring> additional;
     struct Erase { Settings& settings; ~Erase() { SecureZeroMemory(&settings, sizeof(settings)); } } erase{settings};
-    if (!ReadSettings(settingsFile, settings, &cacheContext, &legacyContext)) {
+    if (!ReadSettings(settingsFile, settings, &cacheContext, &legacyContext, &additional)) {
         status << L"Could not read saved settings.\n";
         return 1;
     }
     const DATA_BLOB entropy{static_cast<DWORD>(cacheContext.size()), cacheContext.data()};
     const DATA_BLOB legacyEntropy{static_cast<DWORD>(legacyContext.size()), legacyContext.data()};
-    CalendarSync sync(settings, root / L"events.bin", entropy, status, legacyEntropy);
+    CalendarSync sync(settings, additional, root / L"events.bin", entropy, status, legacyEntropy);
     const ComApartment apartment;
     if (FAILED(apartment.result)) return 1;
     SetCurrentProcessExplicitAppUserModelID(ReminderAppId);
@@ -385,9 +430,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             return server ? RunReminderActivationServer() : ConfigureReminderRegistration(remove);
         }
         const bool reminderTest = count == 2 && !wcscmp(args[1], L"--test-reminder");
+        const bool discovery = count == 3 && wcscmp(args[1], L"--discover") == 0;
         const bool quiet = count == 3 && wcscmp(args[1], L"--check") == 0;
         const bool test = quiet || (count == 3 && wcscmp(args[1], L"--test") == 0);
-        const fs::path settingsFile = test ? fs::path(args[2]) : root / L"settings.bin";
+        const fs::path settingsFile = (test || discovery) ? fs::path(args[2]) : root / L"settings.bin";
         LocalFree(args);
         if (reminderTest) {
             const ComApartment apartment;
@@ -405,14 +451,37 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             if (!shown) MessageBoxW(nullptr, error.c_str(), L"wincal reminder", MB_OK | MB_ICONINFORMATION);
             return shown ? 0 : 1;
         }
+        if (discovery) {
+            const ComApartment apartment;
+            Settings settings;
+            if (FAILED(apartment.result) || !ReadSettings(settingsFile, settings)) return 1;
+            const auto result = DiscoverCalendars(settings);
+            SecureZeroMemory(&settings, sizeof(settings));
+            if (!result.error.empty()) { fwprintf(stderr, L"%ls\n", result.error.c_str()); return 1; }
+            for (const auto& calendar : result.calendars) {
+                const auto row = calendar.url + L"\t" + calendar.name + L"\n";
+                const int length = WideCharToMultiByte(CP_UTF8, 0, row.data(), static_cast<int>(row.size()), nullptr, 0, nullptr, nullptr);
+                if (length <= 0) return 1;
+                std::string utf8(length, '\0');
+                if (!WideCharToMultiByte(CP_UTF8, 0, row.data(), static_cast<int>(row.size()), utf8.data(), length, nullptr, nullptr) ||
+                    fwrite(utf8.data(), 1, utf8.size(), stdout) != utf8.size()) return 1;
+            }
+            return 0;
+        }
         if (!test) return Watch(root);
 
         Settings settings;
         Agenda agenda;
-        if (ReadSettings(settingsFile, settings)) {
+        std::vector<std::wstring> additional;
+        if (ReadSettings(settingsFile, settings, nullptr, nullptr, &additional)) {
             SYSTEMTIME today{};
             GetLocalTime(&today);
-            agenda = QueryAgenda(settings, today);
+            if (additional.empty()) agenda = QueryAgenda(settings, today);
+            else {
+                const auto day = DayFromKey(DayKey(today));
+                auto snapshot = QueryCalendars(settings, additional, {day, AddDays(day, 1)});
+                agenda = {std::move(snapshot.days[DayKey(day)]), std::move(snapshot.error)};
+            }
         } else agenda.error = L"Couldn't read the connection settings.";
         SecureZeroMemory(&settings, sizeof(settings));
         const auto success = L"Calendar connected. Events today: " + std::to_wstring(agenda.events.size());

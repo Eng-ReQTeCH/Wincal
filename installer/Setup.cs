@@ -21,14 +21,14 @@ internal static partial class Setup
     // Keep the storage and registry identity used by previous installers.
     internal const string InstallId = "Win11CalendarFix";
     internal const string Launcher = "Win11CalendarNative.exe";
-    internal const string FlyoutModule = "CalendarFlyout-050.dll";
+    internal const string FlyoutModule = "CalendarFlyout-060.dll";
     const string ShellPackage = "Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy";
     internal const string Tap = "CalendarTap.dll";
-    internal const string Version = "0.5.0";
+    internal const string Version = "0.6.0";
     static readonly string[] LegacyLaunchers = { "Win11CalendarFix.exe", "Win11CalendarFix-016.exe", "Win11CalendarFix-017.exe", "Win11CalendarAgenda.exe" };
     static readonly string[] LegacyFiles = {
         Tap, "CalendarTap-016.dll", "CalendarTap-017.dll", "CalendarFlyout-030.dll", "CalendarFlyout-031.dll",
-        "CalendarFlyout-032.dll", "CalendarFlyout-040.dll", "CalendarFlyout-041.dll", "CalendarFlyout-042.dll", "CalendarFlyout-043.dll", "CalendarFlyout-044.dll", "CalendarFlyout-045.dll"
+        "CalendarFlyout-032.dll", "CalendarFlyout-040.dll", "CalendarFlyout-041.dll", "CalendarFlyout-042.dll", "CalendarFlyout-043.dll", "CalendarFlyout-044.dll", "CalendarFlyout-045.dll", "CalendarFlyout-050.dll"
     };
     internal const string SettingsFile = "settings.bin";
     internal const string UninstallDriver = "Uninstall.cmd";
@@ -109,6 +109,7 @@ internal static partial class Setup
     {
         internal string Url, User, Password;
         internal bool Demo;
+        internal string[] AdditionalCalendars = new string[0];
         internal uint Flags = RemindersOn | SoundOn, Minutes = 5;
     }
 
@@ -128,42 +129,74 @@ internal static partial class Setup
         byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
         try
         {
-            if (clear.Length != 5636 && clear.Length != 5644) throw new IOException("The saved settings have an unknown format.");
+            if (clear.Length != 5636 && (clear.Length < 5644 || clear.Length > 18000 || (clear.Length & 1) != 0)) throw new IOException("The saved settings have an unknown format.");
             if (clear[4094] != 0 || clear[4095] != 0 || clear[4606] != 0 || clear[4607] != 0 || clear[5630] != 0 || clear[5631] != 0 ||
                 BitConverter.ToUInt32(clear, 5632) > 1) throw new IOException("The saved settings are invalid.");
             var value = new SavedSettings { Url = Encoding.Unicode.GetString(clear, 0, 4096).TrimEnd('\0'),
                 User = Encoding.Unicode.GetString(clear, 4096, 512).TrimEnd('\0'), Password = Encoding.Unicode.GetString(clear, 4608, 1024).TrimEnd('\0'),
                 Demo = clear[5632] != 0 };
-            if (clear.Length == 5644) { value.Flags = BitConverter.ToUInt32(clear, 5636); value.Minutes = BitConverter.ToUInt32(clear, 5640); }
+            if (clear.Length >= 5644) { value.Flags = BitConverter.ToUInt32(clear, 5636); value.Minutes = BitConverter.ToUInt32(clear, 5640); }
             if ((value.Flags & ~15u) != 0 || value.Minutes > 1440 || value.Url.Contains("\0") || value.User.Contains("\0") || value.Password.Contains("\0"))
                 throw new IOException("The saved settings are invalid.");
+            if (clear.Length > 5644) {
+                if (value.Demo) throw new IOException("The saved calendars are invalid.");
+                value.AdditionalCalendars = NormalizeCalendars(new Uri(value.Url),
+                    Encoding.Unicode.GetString(clear, 5644, clear.Length - 5644).Split('\n'));
+            }
             return value;
         }
         finally { Array.Clear(clear, 0, clear.Length); }
     }
 
+    const int MaxAdditionalCalendars = 3;
+
+    static string[] NormalizeCalendars(Uri primary, string[] calendars)
+    {
+        if (calendars == null || calendars.Length == 0) return new string[0];
+        if (primary == null || calendars.Length > MaxAdditionalCalendars)
+            throw new ArgumentException("Select at most four calendars.");
+        var result = new string[calendars.Length];
+        for (int i = 0; i < calendars.Length; ++i)
+        {
+            Uri calendar;
+            if (calendars[i].Length >= 2048 || calendars[i].IndexOfAny(new[] { '\0', '\r', '\n', '\t', '\\' }) >= 0 ||
+                !Uri.TryCreate(calendars[i], UriKind.Absolute, out calendar) ||
+                calendar.Scheme != primary.Scheme || calendar.IdnHost != primary.IdnHost || calendar.Port != primary.Port ||
+                calendar.AbsolutePath == "/" || calendar.UserInfo.Length != 0 || calendar.Query.Length != 0 ||
+                calendar.Fragment.Length != 0 || calendar.AbsoluteUri == primary.AbsoluteUri ||
+                Array.IndexOf(result, calendar.AbsoluteUri) >= 0)
+                throw new ArgumentException("Additional calendars must be distinct collections on the same CalDAV server.");
+            result[i] = calendar.AbsoluteUri;
+        }
+        return result;
+    }
+
     internal static void WriteSettings(string path, string url, string user, string password, bool demo,
-        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5)
+        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5,
+        bool allowServiceRoot = false, string[] additionalCalendars = null)
     {
         if (url.Contains("\0") || user.Contains("\0") || password.Contains("\0") || minutes > 1440 || url.IndexOfAny(new[] { '\r', '\n', '\t' }) >= 0)
             throw new ArgumentException("The connection or reminder settings contain an invalid value.");
         url = url.Trim();
+        Uri primary = null;
         if (demo) url = user = password = "";
         else
         {
             Uri uri;
             if (!Uri.TryCreate(url, UriKind.Absolute, out uri) ||
-                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || uri.AbsolutePath == "/" ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || (!allowServiceRoot && uri.AbsolutePath == "/") ||
                 uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
                 throw new ArgumentException("Enter the HTTP or HTTPS URL of your CalDAV calendar collection.");
             url = uri.AbsoluteUri;
+            primary = uri;
             bool loopback = uri.Host == "127.0.0.1" || uri.Host == "[::1]" || uri.Host == "::1";
             if (uri.Scheme == Uri.UriSchemeHttp && !loopback && !allowHttp)
                 throw new ArgumentException("Use HTTPS, or explicitly allow unencrypted HTTP. HTTP exposes your login and calendar data in transit.");
             if (user.Contains(":") || (user.Length == 0 && password.Length != 0)) throw new ArgumentException("Enter a valid username.");
         }
         if (url.Length >= 2048 || user.Length >= 256 || password.Length >= 512) throw new ArgumentException("The URL or login is too long.");
-        byte[] clear = new byte[5644];
+        string additional = string.Join("\n", NormalizeCalendars(primary, additionalCalendars));
+        byte[] clear = new byte[5644 + additional.Length * 2];
         try
         {
             Encoding.Unicode.GetBytes(url, 0, url.Length, clear, 0);
@@ -173,6 +206,7 @@ internal static partial class Setup
             uint flags = (allowHttp ? AllowHttp : 0) | (reminders ? RemindersOn : 0) | (sound ? SoundOn : 0) | (showTitles ? ShowTitles : 0);
             Array.Copy(BitConverter.GetBytes(flags), 0, clear, 5636, 4);
             Array.Copy(BitConverter.GetBytes(minutes), 0, clear, 5640, 4);
+            Encoding.Unicode.GetBytes(additional, 0, additional.Length, clear, 5644);
             VerifyDataPath(path);
             string staged = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)), Guid.NewGuid().ToString("N") + ".tmp");
             try
@@ -189,7 +223,8 @@ internal static partial class Setup
 
     internal static byte[] ConnectionEntropy(SavedSettings settings)
     {
-        byte[] identity = Encoding.Unicode.GetBytes(settings.Url + "\0" + settings.User + "\0" + (settings.Demo ? "1" : "0") + "\0" + "0");
+        string calendars = settings.AdditionalCalendars.Length == 0 ? "" : "\0" + string.Join("\n", settings.AdditionalCalendars);
+        byte[] identity = Encoding.Unicode.GetBytes(settings.Url + "\0" + settings.User + "\0" + (settings.Demo ? "1" : "0") + calendars + "\0" + "0");
         try
         {
             using (var sha = SHA256.Create())
@@ -207,9 +242,10 @@ internal static partial class Setup
     {
         if (!File.Exists(oldSettingsPath) || !File.Exists(cache)) return;
         var previous = ReadSavedSettings(oldSettingsPath);
-        if (previous.Url != next.Url || previous.User != next.User || previous.Demo != next.Demo) return;
+        if (previous.Url != next.Url || previous.User != next.User || previous.Demo != next.Demo ||
+            string.Join("\n", previous.AdditionalCalendars) != string.Join("\n", next.AdditionalCalendars)) return;
         VerifyDataPath(cache);
-        if (new FileInfo(cache).Length > 8 * 1024 * 1024) return;
+        if (new FileInfo(cache).Length > 32 * 1024 * 1024) return;
         byte[] encrypted = File.ReadAllBytes(cache), clear = null;
         byte[] entropy = ConnectionEntropy(next);
         try
@@ -278,7 +314,8 @@ internal static partial class Setup
     }
 
     internal static bool Install(string root, string registry, string url, string user, string password, bool demo,
-        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5)
+        bool allowHttp = false, bool reminders = true, bool sound = true, bool showTitles = false, uint minutes = 5,
+        string[] additionalCalendars = null)
     {
         VerifyDirectory(root);
         using (RegistryKey pending = Registry.CurrentUser.OpenSubKey(registry + @"\RunOnce"))
@@ -295,7 +332,8 @@ internal static partial class Setup
         bool restartOnFailure = false;
         try
         {
-            WriteSettings(temporary, url, user, password, demo, allowHttp, reminders, sound, showTitles, minutes);
+            WriteSettings(temporary, url, user, password, demo, allowHttp, reminders, sound, showTitles, minutes,
+                additionalCalendars: additionalCalendars);
             restartOnFailure = Publish(root, registry);
             if (existing) MigrateCache(settings, Path.Combine(root, "events.bin"), ReadSavedSettings(temporary));
             ReplaceFile(temporary, settings);

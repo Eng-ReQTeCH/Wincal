@@ -27,7 +27,10 @@ internal static partial class Setup
         readonly SavedSettings saved;
         readonly Label feedback;
         readonly TableLayoutPanel content = Stack();
-        bool checking;
+        bool checking, reuseDiscoveredPassword;
+        string selectionPrimary = "";
+        string[] additionalCalendars = new string[0];
+        readonly Label calendarSelection = new Label { AutoSize = true };
 
         internal SetupForm(string directory)
         {
@@ -41,7 +44,8 @@ internal static partial class Setup
             }
             if (saved != null)
             {
-                url.Text = saved.Url;
+                selectionPrimary = url.Text = saved.Url;
+                additionalCalendars = saved.AdditionalCalendars;
                 user.Text = saved.User;
                 allowHttp.Checked = (saved.Flags & AllowHttp) != 0;
                 reminders.Checked = (saved.Flags & RemindersOn) != 0;
@@ -131,7 +135,13 @@ internal static partial class Setup
             card.Padding = new Padding(18, 16, 18, 16);
             AddRow(card, LabelText("Calendar connection", ink, 14, FontStyle.Bold), 12);
             AddRow(card, Field("CalDAV calendar URL", url, 2047), 4);
-            AddRow(card, LabelText("Enter the full calendar collection URL, including its path.", muted, 9), 12);
+            AddRow(card, LabelText("Enter a CalDAV server address to find calendars, or enter a collection URL directly.", muted, 9), 8);
+            var discover = MakeButton("Find calendars", async delegate { await Connect(true); });
+            discover.Enabled = !demo.Checked;
+            AddRow(card, discover, 8);
+            AddRow(card, calendarSelection, 12);
+            url.TextChanged += delegate { UpdateCalendarSelection(); };
+            UpdateCalendarSelection();
             AddRow(card, allowHttp, 4);
             AddRow(card, LabelText("HTTP exposes your login and calendar data in transit. Prefer HTTPS.", muted, 9), 12);
             password.UseSystemPasswordChar = true;
@@ -147,7 +157,7 @@ internal static partial class Setup
             if (saved != null) AddRow(card, LabelText("Leave the password blank to keep it for this same connection.", muted, 9), 12);
             demo.CheckedChanged += delegate
             {
-                url.Enabled = user.Enabled = password.Enabled = !demo.Checked;
+                url.Enabled = user.Enabled = password.Enabled = discover.Enabled = !demo.Checked;
                 SetFeedback(demo.Checked ? "Setup will use a sample event and skip the CalDAV server." :
                     "Leave the login fields empty if your calendar allows anonymous access.", muted);
             };
@@ -255,7 +265,9 @@ internal static partial class Setup
             feedback.Text = message;
         }
 
-        async void TestConnection(object sender, EventArgs args)
+        async void TestConnection(object sender, EventArgs args) { await Connect(false); }
+
+        async Task Connect(bool discover)
         {
             if (checking) return;
             checking = true;
@@ -266,33 +278,39 @@ internal static partial class Setup
             var permitHttp = allowHttp.Checked;
             Enabled = false;
             UseWaitCursor = true;
-            SetFeedback("Testing the CalDAV connection…", muted);
+            SetFeedback(discover ? "Looking for CalDAV calendars…" : "Testing the CalDAV connection…", muted);
             string temp = Path.Combine(Path.GetTempPath(), Setup.Name + "-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(temp);
                 string settings = Path.Combine(temp, SettingsFile);
                 string exe = Path.Combine(temp, Launcher);
-                WriteSettings(settings, inputUrl, inputUser, ResolvePassword(inputUrl, inputUser, inputPassword), useDemo, permitHttp);
+                WriteSettings(settings, inputUrl, inputUser, ResolvePassword(inputUrl, inputUser, inputPassword), useDemo, permitHttp,
+                    allowServiceRoot: discover, additionalCalendars: discover ? null : SelectedAdditionalCalendars());
                 Extract(Launcher, exe);
-                var start = new ProcessStartInfo(exe, "--check " + Quote(settings))
+                var start = new ProcessStartInfo(exe, (discover ? "--discover " : "--check ") + Quote(settings))
                 {
-                    UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true
+                    UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8
                 };
+                string calendars = "";
                 string error = await Task.Run(() =>
                 {
                     using (Process process = Process.Start(start))
                     {
                         var output = process.StandardError.ReadToEndAsync();
+                        var discovered = process.StandardOutput.ReadToEndAsync();
                         if (!process.WaitForExit(70000)) { process.Kill(); process.WaitForExit(); return "The connection test timed out."; }
+                        calendars = discovered.GetAwaiter().GetResult();
                         string message = output.GetAwaiter().GetResult().Trim();
                         if (process.ExitCode == 0) return null;
                         return message.Length > 0 ? message : "The calendar connection could not be verified.";
                     }
                 });
-                if (error == null)
-                    SetFeedback(useDemo ? "The sample calendar is ready." : "Connected. The calendar is ready to sync.", accent);
-                else SetFeedback(error, ink);
+                if (error != null) SetFeedback(error, ink);
+                else if (discover) ChooseCalendar(calendars, saved != null && inputPassword.Length == 0 &&
+                    inputUser == saved.User && inputUrl.Trim() == saved.Url);
+                else SetFeedback(useDemo ? "The sample calendar is ready." : "Connected. The calendar is ready to sync.", accent);
             }
             catch (Exception error) { SetFeedback(error.Message, ink); }
             finally
@@ -313,12 +331,64 @@ internal static partial class Setup
             }
         }
 
+        string[] SelectedAdditionalCalendars()
+        {
+            return !demo.Checked && url.Text.Trim() == selectionPrimary ? additionalCalendars : new string[0];
+        }
+
+        void UpdateCalendarSelection()
+        {
+            var selected = SelectedAdditionalCalendars();
+            calendarSelection.Text = selected.Length == 0 ? "" : (selected.Length + 1) + " calendars selected";
+            calendarSelection.Visible = selected.Length != 0;
+        }
+
+        void ChooseCalendar(string rows, bool canReusePassword)
+        {
+            using (var dialog = new Form { Text = "Choose calendars", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(420, 280), MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            using (var list = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, AccessibleName = "Discovered calendars" })
+            {
+                var urls = new System.Collections.Generic.List<string>();
+                foreach (string row in rows.Split('\n'))
+                {
+                    var values = row.TrimEnd('\r').Split(new[] { '\t' }, 2);
+                    if (values.Length != 2) continue;
+                    urls.Add(values[0]);
+                    list.Items.Add(values[1] + " — " + values[0]);
+                }
+                if (urls.Count == 0) { SetFeedback("No calendars were found at this CalDAV address.", ink); return; }
+                list.SetItemChecked(0, true);
+                list.SelectedIndex = 0;
+                list.ItemCheck += delegate(object sender, ItemCheckEventArgs args) {
+                    if (args.NewValue == CheckState.Checked && list.CheckedItems.Count >= 4) args.NewValue = CheckState.Unchecked;
+                };
+                var choose = new Button { Text = "Use selected calendars", DialogResult = DialogResult.OK, Dock = DockStyle.Bottom, Height = 34 };
+                dialog.Controls.Add(list);
+                dialog.Controls.Add(choose);
+                dialog.AcceptButton = choose;
+                if (dialog.ShowDialog(this) != DialogResult.OK || list.CheckedIndices.Count == 0) {
+                    SetFeedback("No calendar selected.", muted);
+                    return;
+                }
+                var checkedCalendars = new System.Collections.Generic.List<string>();
+                foreach (int index in list.CheckedIndices) checkedCalendars.Add(urls[index]);
+                selectionPrimary = checkedCalendars[0];
+                checkedCalendars.RemoveAt(0);
+                additionalCalendars = checkedCalendars.ToArray();
+                reuseDiscoveredPassword = canReusePassword;
+                url.Text = selectionPrimary;
+                UpdateCalendarSelection();
+                SetFeedback("Calendar selection ready to save.", accent);
+            }
+        }
+
         void Save(object sender, EventArgs args)
         {
             try
             {
                 Install(root, WindowsRegistry, url.Text, user.Text, ResolvePassword(url.Text, user.Text, password.Text), demo.Checked,
-                    allowHttp.Checked, reminders.Checked, sound.Checked, showTitles.Checked, (uint)minutes.Value);
+                    allowHttp.Checked, reminders.Checked, sound.Checked, showTitles.Checked, (uint)minutes.Value, SelectedAdditionalCalendars());
                 StartLauncher(root);
                 Close();
             }
@@ -339,7 +409,8 @@ internal static partial class Setup
         string ResolvePassword(string inputUrl, string inputUser, string inputPassword)
         {
             if (inputPassword.Length != 0 || saved == null || demo.Checked) return inputPassword;
-            if (inputUrl.Trim() == saved.Url && inputUser == saved.User) return saved.Password;
+            if (inputUser == saved.User && (inputUrl.Trim() == saved.Url ||
+                (reuseDiscoveredPassword && inputUrl.Trim() == selectionPrimary))) return saved.Password;
             if (inputUser.Length != 0 && saved.Password.Length != 0)
                 throw new ArgumentException("Enter the password for the changed connection. The saved password is only reused for the same URL and username.");
             return inputPassword;

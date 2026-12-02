@@ -1,8 +1,12 @@
 #include "flyout.h"
+#include "calendar.h"
 #include <ocidl.h>
 #include <xamlom.h>
 #undef GetCurrentTime
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -14,6 +18,7 @@
 using namespace winrt;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
+using Windows::UI::Xaml::Controls::Primitives::ToggleButton;
 using namespace Windows::UI::Xaml::Media;
 
 namespace {
@@ -74,7 +79,9 @@ struct Panel : std::enable_shared_from_this<Panel> {
     ScrollViewer agendaScroll{nullptr};
     Windows::Foundation::IInspectable originalContent{nullptr};
     ScrollBarVisibility originalVertical{};
-    TextBlock text{nullptr};
+    TextBlock syncStatus{nullptr};
+    StackPanel eventRows{nullptr};
+    std::wstring renderedAgenda;
     DispatcherTimer timer{nullptr};
     event_token tick{}, selected{}, dayChanging{};
     bool changedMode{}, listening{}, marking{};
@@ -120,7 +127,67 @@ struct Panel : std::enable_shared_from_this<Panel> {
 
     void RenderAgenda() {
         const hstring value{agenda.TextForDay(day, agendaText.data())};
-        if (text.Text() != value) text.Text(value);
+        if (renderedAgenda != value.c_str()) {
+            renderedAgenda = value.c_str();
+            eventRows.Children().Clear();
+            auto lines = std::wstring_view(renderedAgenda);
+            while (!lines.empty()) {
+                const auto newline = lines.find(L'\n');
+                auto line = lines.substr(0, newline);
+                lines.remove_prefix(newline == lines.npos ? lines.size() : newline + 1);
+                const auto calendarNumber = CalendarNumber(line);
+                if (calendarNumber) line.remove_prefix(2);
+                const auto separator = line.find(L'\t');
+                TextBlock label;
+                label.Text(hstring{line.substr(0, separator)});
+                label.TextWrapping(TextWrapping::Wrap);
+                FrameworkElement header = label;
+                if (calendarNumber) {
+                    constexpr Windows::UI::Color colors[] = {{255, 49, 119, 220}, {255, 25, 134, 97},
+                        {255, 188, 86, 20}, {255, 151, 82, 203}};
+                    Border marker;
+                    marker.BorderBrush(SolidColorBrush(colors[calendarNumber - 1]));
+                    marker.BorderThickness({4, 0, 0, 0});
+                    marker.Padding({6, 0, 0, 0});
+                    marker.Child(label);
+                    header = marker;
+                }
+                if (separator == line.npos) {
+                    eventRows.Children().Append(header);
+                    continue;
+                }
+                ToggleButton show;
+                show.Content(header);
+                const auto accessibleName = calendarNumber ? L"Calendar " + std::to_wstring(calendarNumber) + L": " + label.Text().c_str() : std::wstring(label.Text());
+                Automation::AutomationProperties::SetName(show, hstring{accessibleName});
+                show.HorizontalAlignment(HorizontalAlignment::Stretch);
+                TextBlock details;
+                details.Text(hstring{line.substr(separator + 1)});
+                details.TextWrapping(TextWrapping::Wrap);
+                details.Visibility(Visibility::Collapsed);
+                show.Checked([details](auto, auto) { details.Visibility(Visibility::Visible); });
+                show.Unchecked([details](auto, auto) { details.Visibility(Visibility::Collapsed); });
+                eventRows.Children().Append(show);
+                eventRows.Children().Append(details);
+            }
+        }
+        const auto& coverage = agenda.home.Contains(day) ? agenda.home : agenda.extra;
+        const uint64_t stamp = coverage.Contains(day) ? coverage.lastSuccess : 0;
+        std::wstring label = L"Last successful sync unavailable";
+        if (stamp) {
+            const FILETIME file{static_cast<DWORD>(stamp), static_cast<DWORD>(stamp >> 32)};
+            SYSTEMTIME utc{}, local{};
+            wchar_t date[128]{}, time[128]{};
+            if (FileTimeToSystemTime(&file, &utc) && SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc, &local) &&
+                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, date, 128, nullptr) &&
+                GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, nullptr, time, 128)) {
+                label = L"Last synced ";
+                label += date;
+                label += L" ";
+                label += time;
+            }
+        }
+        if (syncStatus && syncStatus.Text() != hstring{label}) syncStatus.Text(hstring{label});
     }
 
     void RestoreDay(const CalendarViewDayItem& item, const Windows::Foundation::IInspectable& previous) {
@@ -194,15 +261,25 @@ struct Panel : std::enable_shared_from_this<Panel> {
         TextBlock title;
         title.Text(L"Events");
         title.FontWeight({600});
-        text = TextBlock();
-        text.TextWrapping(TextWrapping::Wrap);
         content.Children().Append(title);
+        Button refresh;
+        refresh.Content(box_value(L"Refresh calendar"));
+        refresh.Click([weak = weak_from_this()](auto, auto) {
+            if (const auto self = weak.lock(); self && self->session->Active())
+                InterlockedExchange(&self->session->shared->refreshRequested, 1);
+        });
+        content.Children().Append(refresh);
+        syncStatus = TextBlock();
+        syncStatus.TextWrapping(TextWrapping::Wrap);
+        content.Children().Append(syncStatus);
         content.Margin({16, 8, 16, 12});
         agendaScroll = ScrollViewer();
         agendaScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
         agendaScroll.IsVerticalScrollChainingEnabled(false);
         agendaScroll.MaxHeight(96);
-        agendaScroll.Content(text);
+        eventRows = StackPanel();
+        eventRows.Spacing(4);
+        agendaScroll.Content(eventRows);
         content.Children().Append(agendaScroll);
         wrapper = StackPanel();
         wrapper.Name(L"Win11CalendarFixContent");
@@ -264,7 +341,7 @@ struct Panel : std::enable_shared_from_this<Panel> {
     }
 };
 
-UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.050"); return value; }
+UINT ProbeMessage() { static const UINT value = RegisterWindowMessageW(L"wincal.LiveFlyout.060"); return value; }
 std::atomic<std::shared_ptr<Session>> probing;
 
 LRESULT CALLBACK OnFlyoutThread(int code, WPARAM sent, LPARAM data) noexcept {

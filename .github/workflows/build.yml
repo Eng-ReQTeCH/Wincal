@@ -10,10 +10,14 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2025
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        arch: [x64, arm64]
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
     steps:
       - uses: actions/checkout@v7
         with:

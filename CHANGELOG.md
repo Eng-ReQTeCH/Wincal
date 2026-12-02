@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Show event times and all-day labels in the agenda. Expand an event to see its available location and description.
+- Find CalDAV calendars from setup and select up to four collections on one server. Each calendar has its own accent color in the agenda.
+- Refresh the selected calendar date from the flyout and see when its data last synced. Failed refreshes retain saved events and display the error.
+
+### Compatibility
+
+- Existing offline caches remain readable. Event details and the sync time appear after a successful refresh.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

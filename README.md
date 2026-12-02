@@ -50,7 +50,7 @@ For a remote HTTP connection, explicitly select **Allow unencrypted HTTP** and s
 
 ## Compatibility and privacy
 
-**CalDAV.** wincal reads one calendar over HTTP or HTTPS with anonymous access or HTTP Basic authentication. It needs a direct collection URL and a server that supports calendar-query reports and recurrence expansion. OAuth, automatic discovery, redirects, and event editing are unsupported.
+**CalDAV.** wincal reads up to four calendars from one CalDAV server over HTTP or HTTPS with anonymous access or HTTP Basic authentication. Use **Find calendars** in setup to select collections, or enter a direct collection URL. The server must support calendar-query reports and recurrence expansion. OAuth, cross-server discovery, redirects, and event editing are unsupported.
 
 **Privacy.** Windows encrypts saved credentials, cached events, and reminder history for the current user. Notifications hide event titles by default. HTTPS validates certificates and uses TLS 1.2 or newer; HTTP outside literal loopback addresses requires explicit opt-in. See the [security model](SECURITY.md) for controls and limitations.
 

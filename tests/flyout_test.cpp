@@ -107,14 +107,14 @@ void Lifecycle() {
             calendar.SelectedDates().Clear();
             calendar.SelectedDates().Append(LocalDate(20261117));
             panel->SelectDate(calendar);
-            Check(panel->text.Text() == L"Cached event" && ReadShared(session->shared->cachedSelection) == 20261117,
+            Check(panel->eventRows.Children().GetAt(0).as<TextBlock>().Text() == L"Cached event" && ReadShared(session->shared->cachedSelection) == 20261117,
                 "Selecting a cached date should immediately render its saved event");
             panel->UpdateMarkers(calendar);
             Check(!panel->markedItems.empty(), "The realized native calendar should mark its busy date");
             calendar.SelectedDates().Clear();
             calendar.SelectedDates().Append(LocalDate(20261118));
             panel->SelectDate(calendar);
-            Check(panel->text.Text() == L"No events on this date.", "Selecting a known empty date should render an empty agenda");
+            Check(panel->eventRows.Children().GetAt(0).as<TextBlock>().Text() == L"No events on this date.", "Selecting a known empty date should render an empty agenda");
             auto duplicate = std::make_shared<Panel>();
             duplicate->session = session;
             Check(!duplicate->Install(calendar), "Repeated attachment must not add a duplicate panel");
@@ -145,7 +145,21 @@ void Lifecycle() {
             calendar.SelectedDates().Clear();
             calendar.SelectedDates().Append(LocalDate(20261117));
             panel->SelectDate(calendar);
-            Check(panel->text.Text() == L"Updated event", "A published revision should update the agenda");
+            Check(panel->eventRows.Children().GetAt(0).as<TextBlock>().Text() == L"Updated event", "A published revision should update the agenda");
+
+            Publish(*session, L"Meeting\tRoom A");
+            Check(panel->ReadAgenda(), "The details revision should be available");
+            panel->RenderAgenda();
+            const auto eventButton = panel->eventRows.Children().GetAt(0).as<ToggleButton>();
+            const auto details = panel->eventRows.Children().GetAt(1).as<TextBlock>();
+            Check(details.Text() == L"Room A" && details.Visibility() == Visibility::Collapsed,
+                "Event details should begin collapsed");
+            eventButton.IsChecked(true);
+            Check(details.Visibility() == Visibility::Visible, "Checking an event should expand its details");
+            eventButton.IsChecked(false);
+            Check(details.Visibility() == Visibility::Collapsed, "Unchecking an event should collapse its details");
+            Publish(*session, L"Updated event");
+            Check(panel->ReadAgenda(), "Restore the baseline before the publication race");
 
             std::atomic_bool done{};
             std::thread producer([&] {

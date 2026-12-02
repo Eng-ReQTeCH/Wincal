@@ -13,6 +13,7 @@ inline constexpr int MaxDayText = 4096;
 struct AgendaCoverage {
     LONG first, end;
     wchar_t error[256];
+    uint64_t lastSuccess;
 
     bool Contains(LONG day) const { return first && first <= day && day < end; }
 };
@@ -29,6 +30,8 @@ struct AgendaIndex {
     AgendaEntry days[MaxAgendaDays];
 
     bool IsValid() const {
+        constexpr uint64_t maxFileTime = 2650467743999999999ULL;
+        if (home.lastSuccess > maxFileTime || extra.lastSuccess > maxFileTime) return false;
         if (count > MaxAgendaDays || textLength > MaxAgendaDays * MaxDayText || home.error[255] || extra.error[255]) return false;
         const auto validDay = [](LONG key) {
             if (key < 16010101 || key > 99991231) return false;

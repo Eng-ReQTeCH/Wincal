@@ -62,6 +62,18 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
     };
     const CalendarRange durationRange{DayFromKey(20261116), DayFromKey(20261125)};
     const auto timed = ParseCalendar(eventResponse("UID:timed-fixture\nDTSTART:20261117T120000Z\nDTEND:20261117T130000Z"), durationRange);
+    const auto detailed = ParseCalendar(eventResponse(
+        "DTSTART:20261117T120000\nDURATION:PT1H\nLOCATION:Room A\nDESCRIPTION:Bring notes"), durationRange, true);
+    const auto detailedDay = detailed.days.find(20261117);
+    check(detailed.error.empty() && detailedDay != detailed.days.end() && detailedDay->second.size() == 1 &&
+        detailedDay->second.front().find(L"12:00") != std::wstring::npos &&
+        detailedDay->second.front().find(L"13:00") != std::wstring::npos &&
+        detailedDay->second.front().find(L"\tRoom A") != std::wstring::npos &&
+        detailedDay->second.front().find(L"Bring notes") != std::wstring::npos,
+        "Detailed events show the duration-derived end time, location, and description");
+    const auto allDayDetails = ParseCalendar(eventResponse("DTSTART;VALUE=DATE:20261117"), durationRange, true);
+    check(allDayDetails.days.contains(20261117) && allDayDetails.days.at(20261117).front().find(L"All day") != std::wstring::npos,
+        "Detailed all-day events have an all-day label");
     const auto retitled = ParseCalendar(eventResponse("UID:timed-fixture\nDTSTART:20261117T120000Z\nDTEND:20261117T130000Z", "SUMMARY:Changed title"), durationRange);
     check(timed.error.empty() && timed.timed.size() == 1 && retitled.timed.size() == 1 && timed.timed[0].id == retitled.timed[0].id,
         "Timed reminders must retain a stable UID/start identity across title edits");
@@ -223,6 +235,12 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
     check(offline.Contains(DayKey(day)) && offline.days == snapshot.days && offline.timed == snapshot.timed,
         "The encrypted cache should restore titles and date coverage");
     const CalendarRange query{DayFromKey(cached.first), DayFromKey(cached.end)};
+    CachedCalendar detailedCache{cached.first, cached.end, detailed.days, detailed.timed, 134000000000000000ULL};
+    check(SaveCalendarCache(path, entropy, detailedCache), "The enriched cache should save");
+    const auto restoredDetails = LoadCalendarCache(path, entropy);
+    check(restoredDetails.days == detailedCache.days && restoredDetails.lastSuccess == detailedCache.lastSuccess,
+        "Event details and last successful sync must survive encrypted cache round-trip");
+    check(SaveCalendarCache(path, entropy, cached), "Restore the original settings-bound cache");
     const LONG distantDay = cached.end;
     const CachedCalendar extra{cached.first, DayKey(AddDays(DayFromKey(distantDay), 2)),
         {{20261119, {L"Stale overlap"}}, {distantDay, {L"Distant event"}}}};
@@ -278,6 +296,8 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
         DayKey(AddDays(DayFromKey(fullHome.end), 105)), {}};
     for (int i = 0; i < 125; ++i)
         fullExtra.days[DayKey(AddDays(DayFromKey(fullExtra.first), i))] = {L"Extra title"};
+    fullHome.days[fullHome.first] = std::vector<std::wstring>(20, L"Brief title\t" + std::wstring(1000, L'D'));
+    fullHome.days[fullHome.first].back() = L"Last brief title\tRoom A";
     const auto full = PrepareAgenda({DayFromKey(fullHome.first), DayFromKey(fullHome.end)}, fullHome, fullExtra, L"", L"");
     check(full.index.count == 376 && full.index.textLength == full.text.size() &&
         full.text.size() <= static_cast<size_t>(MaxAgendaDays) * MaxDayText,
@@ -289,7 +309,10 @@ END:VCALENDAR]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status><
             static_cast<size_t>(entry.offset) + entry.length <= full.text.size(),
             "Published dates must be sorted and unique, with every text slice inside the shared buffer");
         const auto value = full.index.TextForDay(entry.day, full.text.data());
-        if (fullHome.Contains(entry.day))
+        if (entry.day == fullHome.first)
+            check(value.find(L"Last brief title") != std::wstring::npos && value.find(L"More events are available") == std::wstring::npos,
+                "Optional details must never displace a summary that would otherwise fit");
+        else if (fullHome.Contains(entry.day))
             check(value.starts_with(L"HHHH") && value.find(L"More events are available") != std::wstring::npos,
                 "Home data must supersede overlapping extra data and clearly indicate truncation");
         else check(value == L"Extra title", "Non-overlapping extra dates must retain their titles");

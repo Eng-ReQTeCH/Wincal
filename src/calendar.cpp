@@ -76,7 +76,7 @@ std::wstring Unescape(std::wstring_view value) {
 }
 
 struct Event {
-    std::wstring start, end, title;
+    std::wstring start, end, title, location, description;
     std::wstring uid;
     uint64_t startUtc{};
     std::wstring duration;
@@ -249,6 +249,8 @@ bool ReadEvents(std::wstring_view ics, std::vector<Event>& events, bool& limited
             if (name == L"DTEND") event.end = value;
             if (name == L"DURATION") { event.duration = value; event.hasDuration = true; }
             if (name == L"SUMMARY") event.title = Unescape(value);
+            if (name == L"LOCATION") event.location = Unescape(value);
+            if (name == L"DESCRIPTION") event.description = Unescape(value);
             if (name == L"UID") { if (value.size() > 1024) return limit(); event.uid = value; }
             if (name == L"STATUS") event.cancelled = _wcsicmp(value.c_str(), L"CANCELLED") == 0;
         }
@@ -339,7 +341,7 @@ void CALLBACK DavStatus(HINTERNET, DWORD_PTR context, DWORD status, void* info, 
 }
 
 std::wstring SendDav(HINTERNET server, DWORD flags, const std::wstring& path, LPCWSTR method,
-    const std::wstring& headers, std::string& body, std::string& response, ULONGLONG budgetMs = RequestBudgetMs) {
+    const std::wstring& headers, const std::string& body, std::string& response, ULONGLONG budgetMs = RequestBudgetMs) {
     const auto state = std::make_shared<AsyncDavState>();
     unique_http request(WinHttpOpenRequest(server, method, path.c_str(), nullptr, nullptr, nullptr, flags), WinHttpCloseHandle);
     const auto deadline = GetTickCount64() + std::min(budgetMs, RequestBudgetMs);
@@ -405,7 +407,7 @@ SYSTEMTIME AddDays(SYSTEMTIME day, int count) {
     return result;
 }
 
-CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range) {
+CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range, bool includeDetails) {
     const LONG firstDay = DayKey(range.first), endDay = DayKey(range.end);
     if (!firstDay || firstDay >= endDay) return {{}, L"Invalid calendar date range."};
     if (response.empty() || response.size() > MaxResponse) return {{}, L"The CalDAV response was empty or too large."};
@@ -499,7 +501,8 @@ CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range)
     std::stable_sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.start < b.start; });
     const auto first = DatePart(range.first);
     CalendarSnapshot result;
-    size_t titleUnits = 0;
+    size_t titleUnits = 0, detailUnits = 0;
+    constexpr size_t maxDetailUnits = MaxIndexedTitleUnits / 2;
     for (const auto& event : events) {
         const auto stamp = event.start.substr(0, 8);
         if (stamp.size() != 8 || stamp.find_first_not_of(L"0123456789") != stamp.npos) continue;
@@ -511,75 +514,97 @@ CalendarSnapshot ParseCalendar(const std::string& response, CalendarRange range)
             if (id.empty()) return {{}, L"Couldn't prepare calendar reminder identifiers."};
             result.timed.push_back({id, title, event.startUtc});
         }
+        std::wstring entry = title;
+        if (includeDetails) {
+            const auto time = [](const std::wstring& stamp) {
+                return stamp.substr(9, 2) + L":" + stamp.substr(11, 2);
+            };
+            if (event.start.size() == 8) entry += L" · All day";
+            else {
+                entry += L" · " + time(event.start);
+                if (!event.end.empty() && event.end != event.start) {
+                    entry += L" – " + time(event.end);
+                    if (event.end.substr(0, 8) != stamp)
+                        entry += L" (" + event.end.substr(0, 4) + L"-" + event.end.substr(4, 2) + L"-" + event.end.substr(6, 2) + L")";
+                }
+            }
+            entry += L'\t';
+            entry += event.location.empty() ? L"No location provided" : event.location;
+            if (!event.description.empty()) entry += L" · " + event.description;
+        }
         for (LONG key = DayKey(day); key && key < endDay; day = AddDays(day, 1), key = DayKey(day)) {
             const auto date = DatePart(day);
             if (date != stamp && event.end <= (event.start.size() == 8 ? date : date + L"T000000")) break;
             titleUnits += title.size() + 10;
             if (titleUnits > MaxIndexedTitleUnits) return {{}, L"The calendar contains too many events to cache."};
-            result.days[key].push_back(title);
+            const auto additionalUnits = entry.size() - title.size();
+            if (additionalUnits <= maxDetailUnits - detailUnits) {
+                detailUnits += additionalUnits;
+                result.days[key].push_back(entry);
+            } else {
+                result.days[key].push_back(title);
+            }
         }
     }
     return result;
 }
 
-CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range) {
-    if (settings.demo) {
-        SYSTEMTIME today{};
-        GetLocalTime(&today);
-        CalendarSnapshot result;
-        const LONG key = DayKey(today);
-        if (key >= DayKey(range.first) && key < DayKey(range.end)) result.days[key] = {L"Sample calendar event"};
-        return result;
-    }
+namespace {
+struct DavConnection {
+    unique_http session{nullptr, WinHttpCloseHandle}, server{nullptr, WinHttpCloseHandle};
+    std::wstring headers, host, path;
+    size_t depth{};
+    DWORD flags{};
+    INTERNET_SCHEME scheme{};
+    INTERNET_PORT port{};
+    ULONGLONG deadline{};
 
+    ~DavConnection() { SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t)); }
+    std::wstring Open(const Settings& settings);
+    std::wstring Request(LPCWSTR method, const std::wstring& target, char requestDepth,
+        const std::string& body, std::string& response) {
+        headers[depth] = requestDepth;
+        response.clear();
+        const auto now = GetTickCount64();
+        if (deadline && now >= deadline) return L"The CalDAV request timed out.";
+        return SendDav(server.get(), flags, target, method, headers, body, response,
+            deadline ? deadline - now : RequestBudgetMs);
+    }
+};
+
+std::wstring DavConnection::Open(const Settings& settings) {
     URL_COMPONENTS url{sizeof(url)};
-    if ((settings.flags & ~KnownSettingsFlags) || settings.reminderMinutes > 1440) return {{}, L"The saved connection options are invalid."};
+    if ((settings.flags & ~KnownSettingsFlags) || settings.reminderMinutes > 1440) return L"The saved connection options are invalid.";
     const auto urlLength = wcsnlen_s(settings.url, _countof(settings.url));
     if (!urlLength || urlLength == _countof(settings.url) ||
         std::any_of(settings.url, settings.url + urlLength, [](wchar_t c) { return c <= L' '; }))
-        return {{}, L"Enter a calendar URL without control characters or unescaped spaces."};
+        return L"Enter a calendar URL without control characters or unescaped spaces.";
     url.dwHostNameLength = url.dwUrlPathLength = url.dwExtraInfoLength = url.dwUserNameLength = url.dwPasswordLength = DWORD(-1);
     if (!WinHttpCrackUrl(settings.url, 0, 0, &url) ||
         (url.nScheme != INTERNET_SCHEME_HTTP && url.nScheme != INTERNET_SCHEME_HTTPS) ||
         !url.dwHostNameLength || !url.dwUrlPathLength || url.dwExtraInfoLength || url.dwUserNameLength || url.dwPasswordLength) {
-        return {{}, L"Enter an HTTP or HTTPS calendar URL without a query, fragment, or credentials."};
+        return L"Enter an HTTP or HTTPS calendar URL without a query, fragment, or credentials.";
     }
-    const std::wstring host(url.lpszHostName, url.dwHostNameLength);
+    host.assign(url.lpszHostName, url.dwHostNameLength);
     const bool loopback = host == L"127.0.0.1" || host == L"[::1]" || host == L"::1";
     if (url.nScheme == INTERNET_SCHEME_HTTP && !loopback && !(settings.flags & AllowInsecureHttp))
-        return {{}, L"HTTP is disabled for this connection. Use HTTPS or explicitly allow unencrypted HTTP in setup."};
-    std::wstring path(url.lpszUrlPath, url.dwUrlPathLength);
+        return L"HTTP is disabled for this connection. Use HTTPS or explicitly allow unencrypted HTTP in setup.";
+    path.assign(url.lpszUrlPath, url.dwUrlPathLength);
     if (path.back() != L'/') path += L'/';
-    unique_http session(WinHttpOpen(L"wincal", loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC), WinHttpCloseHandle);
-    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 5000, 7000)) return {{}, NetworkError()};
+    session.reset(WinHttpOpen(L"wincal", loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC));
+    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 5000, 7000)) return NetworkError();
     DWORD retries = 1;
-    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_CONNECT_RETRIES, &retries, sizeof(retries))) return {{}, NetworkError()};
+    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_CONNECT_RETRIES, &retries, sizeof(retries))) return NetworkError();
     DWORD tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof(tls))) return {{}, NetworkError()};
-    unique_http server(WinHttpConnect(session.get(), host.c_str(), url.nPort, 0), WinHttpCloseHandle);
-    if (!server) return {{}, NetworkError()};
-    const DWORD flags = url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof(tls))) return NetworkError();
+    server.reset(WinHttpConnect(session.get(), host.c_str(), url.nPort, 0));
+    if (!server) return NetworkError();
+    scheme = url.nScheme; port = url.nPort;
+    flags = url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
 
-    // Include zero-duration events exactly at midnight. Results are still
-    // filtered to the requested local dates.
-    const auto from = UtcStamp(range.first, true);
-    const auto to = UtcStamp(range.end);
-    if (from.empty() || to.empty()) return {{}, L"Couldn't calculate the calendar date range."};
-    const std::wstring timeRange = L" start=\"" + from + L"\" end=\"" + to + L"\"";
-    const auto xml = L"<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
-        L"<D:prop><C:calendar-data><C:expand" + timeRange + L"/></C:calendar-data></D:prop>"
-        L"<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\"><C:time-range" + timeRange +
-        L"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>";
-    std::string body;
-    body.reserve(xml.size());
-    for (const auto character : xml) body.push_back(static_cast<char>(character));
-    std::wstring headers = L"Content-Type: application/xml; charset=utf-8\r\nDepth: ";
-    const size_t depth = headers.size();
+    headers = L"Content-Type: application/xml; charset=utf-8\r\nDepth: ";
+    depth = headers.size();
     headers += L"1\r\n";
-    struct ClearHeaders {
-        std::wstring& value;
-        ~ClearHeaders() { SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t)); }
-    } clearHeaders{headers};
     if (settings.username[0]) {
         std::wstring login = std::wstring(settings.username) + L":" + settings.password;
         const ClearString<std::wstring> clearLogin{login};
@@ -594,22 +619,265 @@ CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range) {
         const ClearString<std::wstring> clearEncoded{encoded};
         const bool converted = CryptBinaryToStringW(reinterpret_cast<const BYTE*>(utf8.data()), count, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded.data(), &encodedCount);
         SecureZeroMemory(utf8.data(), utf8.size());
-        if (!converted) return {{}, L"Couldn't encode the CalDAV credentials."};
+        if (!converted) return L"Couldn't encode the CalDAV credentials.";
         headers.append(L"Authorization: Basic ").append(encoded.data(), encodedCount).append(L"\r\n");
         SecureZeroMemory(encoded.data(), encoded.size() * sizeof(wchar_t));
     }
+    return {};
+}
+}
+
+namespace {
+CalendarSnapshot QueryCollection(DavConnection& dav, const std::wstring& path, CalendarRange range, bool includeDetails) {
+    // Include zero-duration events exactly at midnight. Results are still
+    // filtered to the requested local dates.
+    const auto from = UtcStamp(range.first, true);
+    const auto to = UtcStamp(range.end);
+    if (from.empty() || to.empty()) return {{}, L"Couldn't calculate the calendar date range."};
+    const std::wstring timeRange = L" start=\"" + from + L"\" end=\"" + to + L"\"";
+    const auto xml = L"<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+        L"<D:prop><C:calendar-data><C:expand" + timeRange + L"/></C:calendar-data></D:prop>"
+        L"<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\"><C:time-range" + timeRange +
+        L"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>";
+    std::string body;
+    body.reserve(xml.size());
+    for (const auto character : xml) body.push_back(static_cast<char>(character));
     std::string response;
-    auto error = SendDav(server.get(), flags, path, L"REPORT", headers, body, response);
+    auto error = dav.Request(L"REPORT", path, '1', body, response);
     if (!error.empty()) return {{}, std::move(error)};
-    auto calendar = ParseCalendar(response, range);
+    auto calendar = ParseCalendar(response, range, includeDetails);
     if (!calendar.days.empty() || !calendar.error.empty()) return calendar;
 
-    headers[depth] = L'0';
     body = R"(<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>)";
-    error = SendDav(server.get(), flags, path, L"PROPFIND", headers, body, response);
+    error = dav.Request(L"PROPFIND", path, '0', body, response);
     if (!error.empty()) return {{}, std::move(error)};
     if (!IsCalendarCollection(response)) return {{}, L"This URL does not identify a CalDAV calendar. Use the full calendar collection URL from your provider."};
     return calendar;
+}
+
+}
+
+namespace {
+struct DavProperties {
+    std::wstring href, name, principal;
+    std::vector<std::wstring> homes;
+    bool isCalendar{};
+};
+
+bool ReadDavProperties(const std::string& response, std::vector<DavProperties>& resources) {
+    ComPtr<IXmlReader> xml;
+    if (!OpenXml(response, xml)) return false;
+    constexpr std::wstring_view dav = L"DAV:", caldav = L"urn:ietf:params:xml:ns:caldav";
+    std::vector<std::wstring> elements;
+    DavProperties resource, properties;
+    std::wstring value;
+    bool multistatus = false, success = false;
+    XmlNodeType node{};
+    HRESULT result;
+    while ((result = xml->Read(&node)) == S_OK) {
+        if (node == XmlNodeType_Element) {
+            const wchar_t *name{}, *ns{};
+            if (FAILED(xml->GetLocalName(&name, nullptr)) || FAILED(xml->GetNamespaceUri(&ns, nullptr))) return false;
+            const std::wstring_view space(ns);
+            if (elements.empty()) {
+                if (multistatus || space != dav || std::wstring_view(name) != L"multistatus" || xml->IsEmptyElement()) return false;
+                multistatus = true;
+            }
+            if (xml->IsEmptyElement()) {
+                if (elements.size() == 5 && elements[4] == L"Dresourcetype" && space == caldav &&
+                    std::wstring_view(name) == L"calendar") properties.isCalendar = true;
+                continue;
+            }
+            elements.push_back(std::wstring(space == dav ? L"D" : space == caldav ? L"C" : L"?") + name);
+            value.clear();
+            if (elements.size() == 2 && elements.back() == L"Dresponse") resource = {};
+            if (elements.size() == 3 && elements.back() == L"Dpropstat") { properties = {}; success = false; }
+        } else if (node == XmlNodeType_Text || node == XmlNodeType_CDATA || node == XmlNodeType_Whitespace) {
+            const wchar_t* text{};
+            UINT length{};
+            if (FAILED(xml->GetValue(&text, &length)) || length > 2048 || value.size() + length > 2048) return false;
+            value.append(text, length);
+        } else if (node == XmlNodeType_EndElement && !elements.empty()) {
+            const auto& name = elements.back();
+            switch (elements.size()) {
+            case 2:
+                if (name == L"Dresponse" && !resource.href.empty()) {
+                    if (resources.size() == 128) return false;
+                    resources.push_back(std::move(resource));
+                }
+                break;
+            case 3:
+                if (elements[1] != L"Dresponse") break;
+                if (name == L"Dhref") resource.href = value;
+                if (name == L"Dpropstat" && success) {
+                    if (!properties.name.empty()) resource.name = std::move(properties.name);
+                    if (!properties.principal.empty()) resource.principal = std::move(properties.principal);
+                    resource.homes.insert(resource.homes.end(), properties.homes.begin(), properties.homes.end());
+                    resource.isCalendar |= properties.isCalendar;
+                }
+                break;
+            case 4:
+                if (elements[1] == L"Dresponse" && elements[2] == L"Dpropstat" && name == L"Dstatus")
+                    success = (value.starts_with(L"HTTP/1.1 200") || value.starts_with(L"HTTP/1.0 200")) &&
+                        (value.size() == 12 || (value.size() > 12 && value[12] == L' '));
+                break;
+            case 5:
+                if (elements[2] == L"Dpropstat" && elements[3] == L"Dprop" && name == L"Ddisplayname")
+                    properties.name = value;
+                break;
+            case 6:
+                if (elements[2] != L"Dpropstat" || elements[3] != L"Dprop") break;
+                if (elements[4] == L"Dresourcetype" && name == L"Ccalendar") properties.isCalendar = true;
+                if (name == L"Dhref" && elements[4] == L"Dcurrent-user-principal") properties.principal = value;
+                if (name == L"Dhref" && elements[4] == L"Ccalendar-home-set") {
+                    if (properties.homes.size() == 8) return false;
+                    properties.homes.push_back(value);
+                }
+                break;
+            }
+            elements.pop_back();
+            value.clear();
+        }
+    }
+    return result == S_FALSE && multistatus && elements.empty();
+}
+
+std::wstring SameOriginPath(const DavConnection& dav, std::wstring_view href) {
+    if (href.empty() || href.size() >= 2048 ||
+        std::any_of(href.begin(), href.end(), [](wchar_t c) { return c <= L' ' || c == L'\\' || c == L'?' || c == L'#'; }))
+        return {};
+    if (href.front() == L'/') return href.starts_with(L"//") ? std::wstring{} : std::wstring(href);
+    URL_COMPONENTS url{sizeof(url)};
+    url.dwHostNameLength = url.dwUrlPathLength = url.dwExtraInfoLength = url.dwUserNameLength = url.dwPasswordLength = DWORD(-1);
+    if (!WinHttpCrackUrl(href.data(), static_cast<DWORD>(href.size()), 0, &url) ||
+        url.nScheme != dav.scheme || url.nPort != dav.port || url.dwExtraInfoLength || url.dwUserNameLength ||
+        url.dwPasswordLength || !url.dwHostNameLength || !url.dwUrlPathLength ||
+        _wcsicmp(dav.host.c_str(), std::wstring(url.lpszHostName, url.dwHostNameLength).c_str()) != 0)
+        return {};
+    std::wstring path(url.lpszUrlPath, url.dwUrlPathLength);
+    return path.starts_with(L"/") && !path.starts_with(L"//") ? path : std::wstring{};
+}
+}
+
+CalendarDiscovery DiscoverCalendars(const Settings& settings) {
+    DavConnection dav;
+    if (auto error = dav.Open(settings); !error.empty()) return {{}, std::move(error)};
+    constexpr const char* principalRequest = R"(<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-principal/></D:prop></D:propfind>)";
+    constexpr const char* homeRequest = R"(<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-home-set/></D:prop></D:propfind>)";
+    constexpr const char* listRequest = R"(<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:displayname/></D:prop></D:propfind>)";
+    std::string response;
+    std::vector<DavProperties> resources;
+    dav.deadline = GetTickCount64() + 60000;
+    const auto find = [&](const std::wstring& path, char depth, const char* body) {
+        resources.clear();
+        auto error = dav.Request(L"PROPFIND", path, depth, body, response);
+        if (error.empty() && !ReadDavProperties(response, resources)) error = L"The server returned invalid discovery data.";
+        return error;
+    };
+
+    std::vector<std::wstring> homes;
+    if (find(dav.path, '0', principalRequest).empty()) {
+        std::wstring principal;
+        for (const auto& entry : resources) {
+            principal = SameOriginPath(dav, entry.principal);
+            if (!principal.empty()) break;
+        }
+        if (!principal.empty() && find(principal, '0', homeRequest).empty()) {
+            for (const auto& entry : resources) {
+                for (const auto& href : entry.homes) {
+                    auto path = SameOriginPath(dav, href);
+                    if (path.empty() || std::find(homes.begin(), homes.end(), path) != homes.end()) continue;
+                    if (homes.size() == 4) return {{}, L"The server returned too many calendar home collections."};
+                    homes.push_back(std::move(path));
+                }
+            }
+        }
+    }
+    if (homes.empty()) homes.push_back(dav.path);
+
+    CalendarDiscovery discovery;
+    const std::wstring startingUrl(settings.url);
+    const auto authorityEnd = startingUrl.find(L'/', startingUrl.find(L"://") + 3);
+    const auto origin = startingUrl.substr(0, authorityEnd);
+    for (const auto& home : homes) {
+        if (auto error = find(home, '1', listRequest); !error.empty()) return {{}, std::move(error)};
+        for (const auto& entry : resources) {
+            if (!entry.isCalendar) continue;
+            auto path = SameOriginPath(dav, entry.href);
+            if (path.empty()) continue;
+            if (path.back() != L'/') path += L'/';
+            auto url = origin + path;
+            if (url.size() >= std::size(settings.url) ||
+                std::any_of(discovery.calendars.begin(), discovery.calendars.end(), [&](const auto& calendar) { return calendar.url == url; }))
+                continue;
+            auto name = entry.name.empty() ? path : entry.name;
+            for (auto& character : name) if (character < L' ') character = L' ';
+            discovery.calendars.push_back({std::move(url), std::move(name)});
+        }
+    }
+    if (discovery.calendars.empty()) discovery.error = L"No calendars were found at this CalDAV address.";
+    return discovery;
+}
+
+
+CalendarSnapshot QueryCalendar(const Settings& settings, CalendarRange range, bool includeDetails) {
+    if (settings.demo) {
+        SYSTEMTIME today{};
+        GetLocalTime(&today);
+        CalendarSnapshot result;
+        const LONG key = DayKey(today);
+        if (key >= DayKey(range.first) && key < DayKey(range.end))
+            result.days[key] = {includeDetails ? L"Sample calendar event · All day\tSample event from setup" : L"Sample calendar event"};
+        return result;
+    }
+    DavConnection dav;
+    if (auto error = dav.Open(settings); !error.empty()) return {{}, std::move(error)};
+    return QueryCollection(dav, dav.path, range, includeDetails);
+}
+
+CalendarSnapshot QueryCalendars(const Settings& settings, const std::vector<std::wstring>& additional, CalendarRange range) {
+    if (additional.empty()) return QueryCalendar(settings, range, true);
+    DavConnection dav;
+    if (auto error = dav.Open(settings); !error.empty()) return {{}, std::move(error)};
+    std::vector<std::wstring> paths{dav.path};
+    for (const auto& url : additional) {
+        auto path = SameOriginPath(dav, url);
+        if (path.empty() || path == L"/") return {{}, L"The saved calendar selections must use the same CalDAV server."};
+        if (path.back() != L'/') path += L'/';
+        if (std::find(paths.begin(), paths.end(), path) != paths.end())
+            return {{}, L"The saved calendar selections contain a duplicate."};
+        paths.push_back(std::move(path));
+    }
+
+    CalendarSnapshot merged;
+    for (size_t index = 0; index < paths.size(); ++index) {
+        dav.deadline = GetTickCount64() + 12000;
+        auto calendar = QueryCollection(dav, paths[index], range, true);
+        if (!calendar.error.empty()) {
+            merged.failedCalendars |= 1u << index;
+            if (!merged.error.empty()) merged.error += L"\n";
+            merged.error += L"Calendar " + std::to_wstring(index + 1) + L": " + calendar.error;
+            continue;
+        }
+        merged.synchronizedCalendars |= 1u << index;
+        for (auto& [day, entries] : calendar.days) {
+            auto& result = merged.days[day];
+            for (auto& entry : entries) {
+                entry.insert(entry.begin(), static_cast<wchar_t>(L'1' + index));
+                entry.insert(entry.begin(), CalendarMarker);
+                result.push_back(std::move(entry));
+            }
+        }
+        for (auto& event : calendar.timed) {
+            if (index) {
+                event.id = ReminderId(paths[index] + L'\0' + event.id, event.startUtc);
+                if (event.id.empty()) return {{}, L"Couldn't prepare calendar reminder identifiers."};
+            }
+            event.calendarNumber = static_cast<unsigned>(index + 1);
+            merged.timed.push_back(std::move(event));
+        }
+    }
+    return merged;
 }
 
 Agenda ParseAgenda(const std::string& response, SYSTEMTIME day) {
