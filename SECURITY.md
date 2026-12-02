@@ -1,6 +1,6 @@
 # Security model
 
-This document describes wincal 0.5.0. Security controls reduce specific risks; they do not certify the application as vulnerability-free.
+This document describes wincal 0.6.0. Security controls reduce specific risks; they do not certify the application as vulnerability-free.
 
 ## Network connections
 
